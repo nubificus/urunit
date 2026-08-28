@@ -146,10 +146,10 @@ chmod +x /usr/local/bin/urunit
 ### Using a container image
 
 For easier distribution of `urunit`, the
-`harbor.nbfc.io/nubificus/urunit:latest` contains a statically built version of `urunit` at `/urunit`. To extract it into another container:
+`ghcr.io/nubificus/urunit:latest` contains a statically built version of `urunit` at `/urunit`. To extract it into another container:
 
 ```
-FROM harbor.nbfc.io/nubificus/urunit:latest AS urunit
+FROM ghcr.io/nubificus/urunit:latest AS urunit
 ...
 COPY --from=urunit /urunit /urunit
 ```

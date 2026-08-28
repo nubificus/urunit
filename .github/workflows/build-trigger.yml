@@ -7,9 +7,15 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   get-changed-files:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # to check the repository out
+      pull-requests: read # for paths-filter to list the files of a pull request
     outputs:
       version_files: ${{ steps.filter.outputs.version_files}}
       version: ${{ steps.filter.outputs.version }}
@@ -17,13 +23,14 @@ jobs:
       dockerfile: ${{ steps.filter.outputs.dockerfile }}
       c_files: ${{ steps.filter.outputs.c_files}}
       c: ${{ steps.filter.outputs.c }}
+      ci: ${{ steps.filter.outputs.ci }}
     steps:
       - name: Check out code
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
       - name: Get Changed Files
         id: filter
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         with:
           list-files: 'json'
           base: 'main'
@@ -35,24 +42,44 @@ jobs:
               - 'Dockerfile.freebsd'
             c:
               - 'Makefile'
-              - 'main.c'
+              - 'src/**'
+            # A change to the image pipeline runs the pipeline.
+            ci:
+              - '.github/workflows/build.yml'
+              - '.github/workflows/build-trigger.yml'
 
       - name: Show Changed Files
+        env:
+          DOCKERFILE_FILES: ${{ steps.filter.outputs.dockerfile_files }}
+          VERSION_FILES: ${{ steps.filter.outputs.version_files }}
+          C_FILES: ${{ steps.filter.outputs.c_files }}
+          CI_FILES: ${{ steps.filter.outputs.ci_files }}
         run: |
-          echo "Files in dockerfile: ${{ steps.filter.outputs.dockerfile_files }}"
-          echo "Files for version: ${{ steps.filter.outputs.version_files }}"
-          echo "Files in c: ${{ steps.filter.outputs.c_files }}"
-          echo "dockerfile: ${{ steps.filter.outputs.dockerfile}}"
-          echo "c: ${{ steps.filter.outputs.c}}"
-          echo "version: ${{ steps.filter.outputs.version}}"
+          echo "Files in dockerfile: ${DOCKERFILE_FILES}"
+          echo "Files for version: ${VERSION_FILES}"
+          echo "Files in c: ${C_FILES}"
+          echo "Files in ci: ${CI_FILES}"
 
   build-urunit:
     needs: [get-changed-files]
     name: Build and push urunit container images
-    if: ${{ needs.get-changed-files.outputs.c == 'true' || needs.get-changed-files.outputs.dockerfile == 'true' || needs.get-changed-files.outputs.version == 'true' }}
+    # A manual run always builds. paths-filter would compare a manual run on
+    # main with the last commit only.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      needs.get-changed-files.outputs.c == 'true' ||
+      needs.get-changed-files.outputs.dockerfile == 'true' ||
+      needs.get-changed-files.outputs.version == 'true' ||
+      needs.get-changed-files.outputs.ci == 'true'
+    # A called workflow cannot hold more than its caller grants, so this has
+    # to cover what build.yml declares.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     uses: ./.github/workflows/build.yml
-    secrets: inherit
     with:
-      runner: '["base", "dind", "2204"]'
       runner-archs: '["amd64", "arm64"]'
-      version-tag: ${{ needs.get-changed-files.outputs.version == 'true' }}
+      # Only a push to main publishes the version tag, never a pull request
+      # that changes VERSION before the merge.
+      version-tag: ${{ github.event_name == 'push' && needs.get-changed-files.outputs.version == 'true' }}
