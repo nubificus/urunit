@@ -3,46 +3,53 @@ name: Build/publish urunit images
 on:
   workflow_call:
     inputs:
-      runner:
-        type: string
-        default: '["base", "dind", "2204"]'
+      # build-all builds one Linux image per entry, natively on a runner of
+      # that architecture. The manifest job combines the images.
       runner-archs:
         type: string
-        default: '["amd64", "aarch64"]'
-      runner-arch-map:
-        type: string
-        default: '[{"amd64":"x86_64", "aarch64":"aarch64", "armv7l":"armv7l"}]'
+        default: '["amd64", "arm64"]'
       registry:
         type: string
-        default: 'harbor.nbfc.io'
+        default: 'ghcr.io'
       version-tag:
         type: boolean
         default: false
-    secrets:
-      GIT_CLONE_PAT:
-        required: false
-      harbor_user:
-        required: true
-      harbor_secret:
-        required: true
+
+permissions:
+  contents: read
 
 jobs:
   build-all:
     strategy:
       matrix:
-        arch: ["${{ fromJSON(inputs.runner-archs) }}"]
-    runs-on: ${{ format('{0}-{1}', join(fromJSON(inputs.runner), '-'), matrix.arch) }}
+        arch: ${{ fromJSON(inputs.runner-archs) }}
+    # The arm64 runner for arm64, and the amd64 runner for any other entry.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     permissions:
+      contents: read # to check the repository out
+      packages: write # to push the images to GHCR
       id-token: write # to complete the identity challenge with sigstore/fulcio when running outside of PRs
-    continue-on-error: true
     env:
       IMAGE_NAME: ${{ inputs.registry }}/${{ github.repository }}
+      ARCH: ${{ matrix.arch }}
     steps:
+      # The image is built for the runner architecture. Stop an entry without
+      # a runner, instead of pushing an amd64 image under its tag.
+      - name: Check the runner architecture
+        run: |
+          runner_arch=$(dpkg --print-architecture)
+          if [[ "$runner_arch" != "$ARCH" ]]; then
+            echo "::error::No runner for ${ARCH}. This runner is ${runner_arch}."
+            exit 1
+          fi
+
       - name: Checkout the repo
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
-      - name: Set short SHA
-        run: echo "SHA_SHORT=${GITHUB_SHA::7}" >> $GITHUB_ENV
+      # GHCR rejects uppercase image names, while github.repository keeps
+      # the owner's case.
+      - name: Lowercase the image name
+        run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -51,8 +58,8 @@ jobs:
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef
         with:
           registry: ${{ inputs.registry }}
-          username: ${{ secrets.harbor_user }}
-          password: ${{ secrets.harbor_secret }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract Docker metadata
         id: meta
@@ -72,12 +79,6 @@ jobs:
           push: true
           file: "Dockerfile"
           provenance: false
- 
-      - name: Get image digest
-        run: |
-          echo "IMAGE_DIGEST=$(docker inspect \
-          ${{ env.IMAGE_NAME }}:${{ matrix.arch }}-${{ env.SHA_SHORT }} | \
-          jq -r '.[0].Id')" >> $GITHUB_ENV
 
       - name: Install cosign
         uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # main
@@ -97,8 +98,10 @@ jobs:
     # Cross-compiled on a Linux amd64 runner (see Dockerfile.freebsd); the
     # resulting image is stamped os=freebsd and amended into the manifest list
     # below. Required: a FreeBSD build failure blocks the pipeline.
-    runs-on: ${{ format('{0}-{1}', join(fromJSON(inputs.runner), '-'), 'amd64') }}
+    runs-on: ubuntu-24.04
     permissions:
+      contents: read # to check the repository out
+      packages: write # to push the images to GHCR
       id-token: write # to complete the identity challenge with sigstore/fulcio when running outside of PRs
     env:
       IMAGE_NAME: ${{ inputs.registry }}/${{ github.repository }}
@@ -106,8 +109,10 @@ jobs:
       - name: Checkout the repo
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
-      - name: Set short SHA
-        run: echo "SHA_SHORT=${GITHUB_SHA::7}" >> $GITHUB_ENV
+      # GHCR rejects uppercase image names, while github.repository keeps
+      # the owner's case.
+      - name: Lowercase the image name
+        run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -116,8 +121,8 @@ jobs:
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef
         with:
           registry: ${{ inputs.registry }}
-          username: ${{ secrets.harbor_user }}
-          password: ${{ secrets.harbor_secret }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract Docker metadata
         id: meta
@@ -155,8 +160,10 @@ jobs:
 
   manifest:
     needs: [build-all, build-freebsd]
-    runs-on: base-dind-2204-amd64
+    runs-on: ubuntu-24.04
     permissions:
+      contents: read # to check the repository out
+      packages: write # to push the images to GHCR
       id-token: write # to complete the identity challenge with sigstore/fulcio when running outside of PRs
     env:
       IMAGE_NAME: ${{ inputs.registry }}/${{ github.repository }}
@@ -164,55 +171,46 @@ jobs:
       - name: Checkout the repo
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
+      # GHCR rejects uppercase image names, while github.repository keeps
+      # the owner's case.
+      - name: Lowercase the image name
+        run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
+
       - name: Set short SHA
-        run: echo "SHA_SHORT=${GITHUB_SHA::7}" >> $GITHUB_ENV
+        run: echo "SHA_SHORT=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
 
       - name: Log into registry ${{ inputs.registry }}
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef
         with:
           registry: ${{ inputs.registry }}
-          username: ${{ secrets.harbor_user }}
-          password: ${{ secrets.harbor_secret }}
-
-      - name: Set Docker tag based on branch or PR
-        id: tag
-        run: |
-          if [[ ${{ inputs.version-tag }} == true ]]; then
-            echo "Version change detected. Using version: $( cat VERSION )."
-            echo "TAG=$( cat VERSION ) " >> $GITHUB_ENV
-          elif [[ "${GITHUB_REF##*/}" == "main" ]]; then
-            echo "Change in main branch detected. Using latest tag."
-            echo "TAG=latest" >> $GITHUB_ENV
-          else
-            SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
-            echo "Using tag: ${SHORT_SHA}."
-            echo "TAG=${SHORT_SHA}" >> $GITHUB_ENV
-          fi
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Process runner architectures and create docker manifest
         id: create-manifest
+        # Unlike the default shell, bash sets pipefail, so a failed manifest
+        # push fails this step.
+        shell: bash
+        env:
+          RUNNER_ARCHS: ${{ inputs.runner-archs }}
         run: |
-          runner_archs='${{ inputs.runner-archs }}'  # Using the input string array
-          amend_command=""
-
-          # Loop over the architectures and build the amend command
-          for arch in $(echo $runner_archs | jq -r '.[]'); do
-            amend_command+=" --amend ${{ env.IMAGE_NAME }}:$arch-${{ env.SHA_SHORT }}"
+          manifests=()
+          for arch in $(echo "$RUNNER_ARCHS" | jq -r '.[]'); do
+            manifests+=("${IMAGE_NAME}:${arch}-${SHA_SHORT}")
           done
 
           # Include the FreeBSD image (build-freebsd is a required dependency,
           # so if we got here it was built and pushed).
-          amend_command+=" --amend ${{ env.IMAGE_NAME }}:freebsd-amd64-${{ env.SHA_SHORT }}"
+          manifests+=("${IMAGE_NAME}:freebsd-amd64-${SHA_SHORT}")
 
-          echo "-------------------- Amend command constructed -------------------"
-          echo "$amend_command"
+          echo "-------------------- Per-platform images --------------------------"
+          printf '%s\n' "${manifests[@]}"
 
-          # Create the docker manifest with the amend command
-          docker manifest create ${{ env.IMAGE_NAME }}:${{ env.TAG }} $amend_command
-
-          # Optionally push the manifest (comment out if not needed)
-          VAR=`docker manifest push ${{ env.IMAGE_NAME }}:${{ env.TAG }} | tail -1`
-          echo "manifest_sha=$VAR" >> "$GITHUB_OUTPUT"
+          # Push under the short SHA only. latest and the version tag follow
+          # once cosign has signed the manifest list.
+          docker manifest create "${IMAGE_NAME}:${SHA_SHORT}" "${manifests[@]}"
+          digest=$(docker manifest push "${IMAGE_NAME}:${SHA_SHORT}" | tail -1)
+          echo "manifest_sha=${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Install cosign
         uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # main
@@ -227,3 +225,23 @@ jobs:
           -a "workflow=${{github.workflow}}" \
           -a "ref=${{github.sha}}" \
           -a "author=Nubificus LTD"
+
+      # main moves latest, and a VERSION change on main adds the version tag
+      # too, so a release also becomes latest. buildx keeps the digest when
+      # it copies a single manifest list, so the signature also covers these
+      # tags.
+      - name: Tag the signed manifest list
+        env:
+          DIGEST: ${{ steps.create-manifest.outputs.manifest_sha }}
+          VERSION_TAG: ${{ inputs.version-tag }}
+        run: |
+          tags=()
+          if [[ "$VERSION_TAG" == true ]]; then
+            tags+=(-t "${IMAGE_NAME}:$(cat VERSION)")
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tags+=(-t "${IMAGE_NAME}:latest")
+          fi
+          if [[ ${#tags[@]} -gt 0 ]]; then
+            docker buildx imagetools create "${tags[@]}" "${IMAGE_NAME}@${DIGEST}"
+          fi
