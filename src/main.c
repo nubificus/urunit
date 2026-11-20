@@ -366,6 +366,40 @@ static inline int skip_start_marker(char **position, ro_buf end, ro_buf marker) 
 	return 0;
 }
 
+// read_field: Reads the field with the given key from the record at the
+// position. It terminates the record in place.
+//
+// Arguments:
+// 1. position:	The position of the record. On success, it moves past the
+//		record and its newline.
+// 2. end:	The end of the configuration buffer.
+// 3. key:	The key of the field, e.g. "UID:".
+// 4. field:	Receives the start of the record.
+//
+// Return value:
+// On success, 0 is returned.
+// On failure, -1 is returned and position and field stay intact: the record
+// has another key or no newline.
+static inline int read_field(char **position, ro_buf end, ro_buf key, char **field) {
+	size_t record_len = 0;
+	int match = 0;
+	int ret = 0;
+
+	ret = get_record_len(*position, end, &record_len);
+	if (ret != 0) {
+		return -1;
+	}
+	match = compare_field(*position, record_len, key);
+	if (!match) {
+		return -1;
+	}
+	(*position)[record_len] = '\0';
+	*field = *position;
+	*position += record_len + 1;
+
+	return 0;
+}
+
 // parse_envs: Parses a list with one string in every line. The list should begin
 // with the special string "UES" and each line should contain an environment
 // variable. The last line in the list should be the special string "UEE"
@@ -565,8 +599,10 @@ int get_string_val(char *str, char **value) {
 // ARC:<number of arguments>      (optional, followed by ARC lines of)
 // ARV:<argument>                 (taken verbatim)
 // UCE
-// It alters the given list, replacing the new line characters with '\0', so
-// the strings in the result point into the configuration buffer.
+// The fields must appear exactly in this order, as urunc writes them, so a
+// missing, repeated, unknown or reordered field is an error. It alters the
+// given list, replacing the new line characters with '\0', so the strings
+// in the result point into the configuration buffer.
 //
 // Arguments:
 // 1. string_area:	The position of the list. On success, it moves past the
@@ -578,15 +614,16 @@ int get_string_val(char *str, char **value) {
 // Return value:
 // 0 if the list was parsed.
 // -1 if the list is missing or invalid: the first record is not exactly
-// "UCS", a value is invalid, the ARV records do not match ARC, the "UCE"
-// record is missing, or an allocation failed. string_area and pconf stay
-// intact.
+// "UCS", a field is missing, repeated, unknown or out of order, a value is
+// invalid, the ARV records do not match ARC, the "UCE" record is missing,
+// or an allocation failed. string_area and pconf stay intact.
 int parse_process_config(char **const string_area, size_t max_sz, struct process_config **const pconf) {
 	struct process_config *conf = NULL;
 	ro_buf end = *string_area + max_sz;
 	char *next = *string_area;
-	size_t record_len = 0;
-	uint32_t found_argv = 0;
+	char *field = NULL;
+	uint32_t argc = 0;
+	uint32_t i = 0;
 	int ret = 0;
 
 	ret = skip_start_marker(&next, end, "UCS");
@@ -605,85 +642,85 @@ int parse_process_config(char **const string_area, size_t max_sz, struct process
 	conf->argv = NULL;
 	conf->argc = 0;
 
-	ret = get_record_len(next, end, &record_len);
-	while (ret == 0) {
-		char *tmp_field = next;
-
-		next += record_len + 1;
-		tmp_field[record_len] = '\0';
-
-		if (compare_field(tmp_field, record_len, "UID:")) {
-			ret = get_uint_val(tmp_field, &(conf->uid));
-			if (ret != 0) {
-				fprintf(stderr, "Failed to retreive UID information from %s\n", tmp_field);
-				break;
-			}
-		} else 	if (compare_field(tmp_field, record_len, "GID:")) {
-			ret = get_uint_val(tmp_field, &(conf->gid));
-			if (ret != 0) {
-				fprintf(stderr, "Failed to retreive GID information from %s\n", tmp_field);
-				break;
-			}
-		} else 	if (compare_field(tmp_field, record_len, "WD:")) {
-			ret = get_string_val(tmp_field, &(conf->wdir));
-			if (ret != 0) {
-				fprintf(stderr, "Failed to retreive WD information from %s\n", tmp_field);
-				break;
-			}
-		} else if (compare_field(tmp_field, record_len, "ARC:")) {
-			// Number of arguments of the application command. It
-			// must precede the ARV entries.
-			uint32_t argc = 0;
-
-			ret = get_uint_val(tmp_field, &argc);
-			if (ret != 0 || conf->argv != NULL) {
-				fprintf(stderr, "Failed to retrieve ARC information from %s\n", tmp_field);
-				break;
-			}
-			// Every ARV record takes at least "ARV:" and the newline,
-			// so a larger count cannot fit in the rest of the buffer.
-			// Check it before the allocation.
-			if ((size_t)argc > (size_t)(end - next) / (strlen("ARV:") + 1)) {
-				fprintf(stderr, "ARC is larger than the rest of the configuration\n");
-				break;
-			}
-			// The bound above already keeps "argc + 1" from wrapping. The
-			// size_t cast is a second guard: in 32 bits, argc == UINT32_MAX
-			// would wrap to 0, and the ARV writes would overflow the
-			// zero-size array.
-			conf->argv = calloc((size_t)argc + 1, sizeof(char *));
-			if (!conf->argv) {
-				fprintf(stderr, "Failed to allocate memory for the application arguments\n");
-				break;
-			}
-			conf->argc = argc;
-			found_argv = 0;
-		} else if (compare_field(tmp_field, record_len, "ARV:")) {
-			// One argument of the application command, taken verbatim
-			// (it may contain spaces or be empty).
-			if (conf->argv == NULL || found_argv >= conf->argc) {
-				fprintf(stderr, "Unexpected ARV entry %s\n", tmp_field);
-				break;
-			}
-			// We keep any argument verbatim because anything can be
-			// an argument (except a new line which is not supported)
-			conf->argv[found_argv++] = tmp_field + 4;
-			DEBUG_PRINTF("Found argument %s\n", tmp_field + 4);
-		} else 	if (compare_marker(tmp_field, record_len, "UCE")) {
-			if (conf->argv != NULL && found_argv != conf->argc) {
-				fprintf(stderr, "Expected %u arguments, found %u\n", conf->argc, found_argv);
-				break;
-			}
-			*string_area = next;
-			*pconf = conf;
-			return 0;
-		}
-		ret = get_record_len(next, end, &record_len);
+	ret = read_field(&next, end, "UID:", &field);
+	if (ret != 0) {
+		goto parse_process_config_free;
+	}
+	ret = get_uint_val(field, &(conf->uid));
+	if (ret != 0) {
+		fprintf(stderr, "Failed to retrieve UID information from %s\n", field);
+		goto parse_process_config_free;
+	}
+	ret = read_field(&next, end, "GID:", &field);
+	if (ret != 0) {
+		goto parse_process_config_free;
+	}
+	ret = get_uint_val(field, &(conf->gid));
+	if (ret != 0) {
+		fprintf(stderr, "Failed to retrieve GID information from %s\n", field);
+		goto parse_process_config_free;
+	}
+	ret = read_field(&next, end, "WD:", &field);
+	if (ret != 0) {
+		goto parse_process_config_free;
+	}
+	ret = get_string_val(field, &(conf->wdir));
+	if (ret != 0) {
+		fprintf(stderr, "Failed to retrieve WD information from %s\n", field);
+		goto parse_process_config_free;
 	}
 
-	// A field was invalid, the "UCE" record is missing, or the allocation
-	// failed. The message holds for all of them, and the detail comes
-	// before it.
+	// The command is optional: urunc writes ARC only for FreeBSD and
+	// NetBSD. Without ARC, the next record must be "UCE".
+	ret = read_field(&next, end, "ARC:", &field);
+	if (ret == 0) {
+		ret = get_uint_val(field, &argc);
+		if (ret != 0) {
+			fprintf(stderr, "Failed to retrieve ARC information from %s\n", field);
+			goto parse_process_config_free;
+		}
+		// Every ARV record takes at least "ARV:" and the newline,
+		// so a larger count cannot fit in the rest of the buffer.
+		// Check it before the allocation.
+		if ((size_t)argc > (size_t)(end - next) / (strlen("ARV:") + 1)) {
+			fprintf(stderr, "ARC is larger than the rest of the configuration\n");
+			goto parse_process_config_free;
+		}
+		// The bound above already keeps "argc + 1" from wrapping. The
+		// size_t cast is a second guard: in 32 bits, argc == UINT32_MAX
+		// would wrap to 0, and the ARV writes would overflow the
+		// zero-size array.
+		conf->argv = calloc((size_t)argc + 1, sizeof(char *));
+		if (!conf->argv) {
+			fprintf(stderr, "Failed to allocate memory for the application arguments\n");
+			goto parse_process_config_free;
+		}
+		conf->argc = argc;
+		// Exactly ARC arguments follow, each taken verbatim (it may
+		// contain spaces or be empty).
+		for (i = 0; i < argc; i++) {
+			ret = read_field(&next, end, "ARV:", &field);
+			if (ret != 0) {
+				goto parse_process_config_free;
+			}
+			conf->argv[i] = field + strlen("ARV:");
+			DEBUG_PRINTF("Found argument %s\n", conf->argv[i]);
+		}
+	}
+
+	ret = skip_start_marker(&next, end, "UCE");
+	if (ret != 0) {
+		goto parse_process_config_free;
+	}
+	*string_area = next;
+	*pconf = conf;
+
+	return 0;
+
+parse_process_config_free:
+	// A field is missing, repeated, unknown or out of order, a value is
+	// invalid, the "UCE" record is missing, or the allocation failed. The
+	// message holds for all of them, and the detail comes before it.
 	fprintf(stderr, "Failed to parse the application execution environment configuration\n");
 	free(conf->argv);
 	free(conf);
@@ -698,9 +735,11 @@ int parse_process_config(char **const string_area, size_t max_sz, struct process
 // MSK:<netmask>
 // UNE
 // It is used by guests that can not get the network configuration from the
-// kernel command line (e.g. FreeBSD). It alters the given list, replacing the
-// new line characters with '\0', so the strings in the result point into the
-// configuration buffer.
+// kernel command line (e.g. FreeBSD). Every field is optional, but the fields
+// that are present must appear in this order, each at most once, so a
+// repeated, unknown or reordered field is an error. It alters the given list,
+// replacing the new line characters with '\0', so the strings in the result
+// point into the configuration buffer.
 //
 // Arguments:
 // 1. string_area:	The position of the list. On success, it moves past the
@@ -709,17 +748,31 @@ int parse_process_config(char **const string_area, size_t max_sz, struct process
 // 3. nconf:		Receives the parsed configuration. The caller frees it.
 //
 // Return value:
-// 0 if the list was parsed. A field with an empty value stays NULL.
-// -1 if the list is missing or invalid: the first record is not exactly
-// "UNS", the "UNE" record is missing, or the allocation failed. string_area
-// and nconf stay intact.
+// 0 if the list was parsed, or if the list is absent because the remaining
+// bytes do not begin with "UNS". An absent list leaves string_area and nconf
+// intact. A missing field and a field with an empty value stay NULL.
+// -1 if the list is invalid: the first record begins with "UNS" but is not
+// exactly "UNS", a field is repeated, unknown or out of order, the "UNE"
+// record is missing, or the allocation failed. string_area and nconf stay
+// intact.
 int parse_net_config(char **const string_area, size_t max_sz, struct net_config **const nconf) {
 	struct net_config *conf = NULL;
 	ro_buf end = *string_area + max_sz;
 	char *next = *string_area;
-	size_t record_len = 0;
+	char *field = NULL;
+	int match = 0;
 	int ret = 0;
 
+	// The list is optional, because urunc writes it only for FreeBSD and
+	// NetBSD. Only the prefix is checked here, so a damaged marker such as
+	// "UNSX" fails in skip_start_marker instead of counting as absent.
+	if (max_sz < 3) {
+		return 0;
+	}
+	match = memcmp(next, "UNS", 3) == 0;
+	if (!match) {
+		return 0;
+	}
 	ret = skip_start_marker(&next, end, "UNS");
 	if (ret != 0) {
 		fprintf(stderr, "Invalid format of network configuration\n");
@@ -737,44 +790,51 @@ int parse_net_config(char **const string_area, size_t max_sz, struct net_config 
 	conf->gateway = NULL;
 	conf->mask = NULL;
 
-	ret = get_record_len(next, end, &record_len);
-	while (ret == 0) {
-		char *tmp_field = next;
-
-		next += record_len + 1;
-		tmp_field[record_len] = '\0';
-
-		// An empty value (e.g. "IP:") means the field is not set.
-		if (compare_field(tmp_field, record_len, "IP:")) {
-			ret = get_string_val(tmp_field, &(conf->ip));
-			if (ret != 0) {
-				conf->ip = NULL;
-				fprintf(stderr, "Failed to retreive IP information from %s\n", tmp_field);
-			}
-		} else if (compare_field(tmp_field, record_len, "GW:")) {
-			ret = get_string_val(tmp_field, &(conf->gateway));
-			if (ret != 0) {
-				conf->gateway = NULL;
-				fprintf(stderr, "Failed to retreive GW information from %s\n", tmp_field);
-			}
-		} else if (compare_field(tmp_field, record_len, "MSK:")) {
-			ret = get_string_val(tmp_field, &(conf->mask));
-			if (ret != 0) {
-				conf->mask = NULL;
-				fprintf(stderr, "Failed to retreive MSK information from %s\n", tmp_field);
-			}
-		} else if (compare_marker(tmp_field, record_len, "UNE")) {
-			DEBUG_PRINTF("Found network config ip=%s gw=%s mask=%s\n",
-				     conf->ip ? conf->ip : "", conf->gateway ? conf->gateway : "",
-				     conf->mask ? conf->mask : "");
-			*string_area = next;
-			*nconf = conf;
-			return 0;
+	// A missing field and an empty value (e.g. "IP:") both mean the field
+	// is not set. read_field leaves next intact when the record has another
+	// key, so the same record is tried against the next key, and a record
+	// that matches no key fails at "UNE".
+	ret = read_field(&next, end, "IP:", &field);
+	if (ret == 0) {
+		ret = get_string_val(field, &(conf->ip));
+		if (ret != 0) {
+			conf->ip = NULL;
+			fprintf(stderr, "Failed to retrieve IP information from %s\n", field);
 		}
-		ret = get_record_len(next, end, &record_len);
+	}
+	ret = read_field(&next, end, "GW:", &field);
+	if (ret == 0) {
+		ret = get_string_val(field, &(conf->gateway));
+		if (ret != 0) {
+			conf->gateway = NULL;
+			fprintf(stderr, "Failed to retrieve GW information from %s\n", field);
+		}
+	}
+	ret = read_field(&next, end, "MSK:", &field);
+	if (ret == 0) {
+		ret = get_string_val(field, &(conf->mask));
+		if (ret != 0) {
+			conf->mask = NULL;
+			fprintf(stderr, "Failed to retrieve MSK information from %s\n", field);
+		}
 	}
 
-	fprintf(stderr, "Invalid format of network configuration. \"UNE\" was not found\n");
+	ret = skip_start_marker(&next, end, "UNE");
+	if (ret != 0) {
+		goto parse_net_config_free;
+	}
+	DEBUG_PRINTF("Found network config ip=%s gw=%s mask=%s\n",
+		     conf->ip ? conf->ip : "", conf->gateway ? conf->gateway : "",
+		     conf->mask ? conf->mask : "");
+	*string_area = next;
+	*nconf = conf;
+
+	return 0;
+
+parse_net_config_free:
+	// A field is repeated, unknown or out of order, or the "UNE" record is
+	// missing.
+	fprintf(stderr, "Invalid format of network configuration\n");
 	free(conf);
 	return -1;
 }
@@ -991,11 +1051,47 @@ static void free_parsed_config(char **envs, struct process_config *pconf, struct
 	free(nconf);
 }
 
-// get_config_from_file: Reads the contents of <file> argumen and it parses the 
-// app execution configuration and environment variables list.
-// The app execution configuration list starts with the line "UCS" and ends with the
-// line "UCE". Respectively, the environment variable list, starts with the "UES" line
-// and ends with the line "UES".
+// check_padding: Checks the bytes after the last list. urunc pads a
+// configuration that the guest reads from a raw device (FreeBSD, NetBSD) to
+// whole 512-byte sectors, with a "PAD" record followed by newlines. Every
+// other configuration ends right after the last list. Keep the check strict:
+// together with the fixed list order, check_padding makes sure that every
+// byte urunc wrote is read by the list urunc wrote it for.
+//
+// Arguments:
+// 1. position:	The first byte after the last list.
+// 2. max_sz:	The number of bytes left in the configuration buffer.
+//
+// Return value:
+// 0 if nothing or only the padding follows the last list.
+// -1 otherwise: an unknown or repeated list, a first record that is not
+// exactly "PAD", or a byte other than a newline after the "PAD" record.
+static int check_padding(char *position, size_t max_sz) {
+	ro_buf end = position + max_sz;
+	int ret = 0;
+
+	if (max_sz == 0) {
+		return 0;
+	}
+	ret = skip_start_marker(&position, end, "PAD");
+	if (ret != 0) {
+		return -1;
+	}
+	while (position < end && *position == '\n') {
+		position++;
+	}
+	if (position != end) {
+		return -1;
+	}
+
+	return 0;
+}
+
+// get_config_from_file: Reads the configuration file and parses its lists, in
+// the order urunc writes them: the environment variables ("UES" to "UEE"), the
+// process configuration ("UCS" to "UCE"), the block volumes ("UBS" to "UBE")
+// and the optional network configuration ("UNS" to "UNE"). Only the padding
+// of a raw device may follow the last list.
 //
 // Arguments:
 // 1. file:	The name of the file that contains the configuration.
@@ -1018,6 +1114,7 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 	struct block_config **bconf = NULL;
 	struct net_config *nconf = NULL;
 	char *conf_area = NULL;
+	char *init_conf_area = NULL;
 	int ret = 0;
 
 	buf = read_file_and_size(file, &size);
@@ -1028,67 +1125,48 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 	conf_area = buf;
 
 	DEBUG_PRINT("Checking for environment variables list\n");
-	// Check if the special string "UES" is present
-	// which means that now starts the environment variable
-	// list.
-	if (size >= 3 && memcmp(conf_area, "UES", 3) == 0) {
-		char *init_conf_area = conf_area;
-		// Extract the environment variables from the list
-		ret = parse_envs(&conf_area, size, &app_envs);
-		if (ret != 0) {
-			goto get_env_vars_error_free;
-		}
-		if (!app_envs.vars) {
-			fprintf(stderr, "Warning: No environment variables found in the configuration\n");
-		}
-		// Reduce the size of the config by the bytes parsed
-		// for the environment variables list.
-		size -= conf_area - init_conf_area;
+	init_conf_area = conf_area;
+	ret = parse_envs(&conf_area, size, &app_envs);
+	if (ret != 0) {
+		goto get_env_vars_error_free;
 	}
+	if (!app_envs.vars) {
+		fprintf(stderr, "Warning: No environment variables found in the configuration\n");
+	}
+	size -= conf_area - init_conf_area;
 
 	DEBUG_PRINT("Checking for execution environment configuration\n");
-	// Check if the special string "UCS" is present
-	// which means that now starts the configuration for the application
-	// execution environment
-	if (size >= 3 && memcmp(conf_area, "UCS", 3) == 0) {
-		char *init_conf_area = conf_area;
-		// Extract the environment variables from the list
-		ret = parse_process_config(&conf_area, size, &pconf);
-		if (ret != 0) {
-			goto get_env_vars_error_free;
-		}
-		// Reduce the size of the config by the bytes parsed
-		// for the environment variables list.
-		size -= conf_area - init_conf_area;
+	init_conf_area = conf_area;
+	ret = parse_process_config(&conf_area, size, &pconf);
+	if (ret != 0) {
+		goto get_env_vars_error_free;
 	}
+	size -= conf_area - init_conf_area;
 
 	DEBUG_PRINT("Checking for block volumes mount configuration\n");
-	// Check if the special string "UBS" is present
-	// which means that now starts the configuration for the block mounts
-	if (size >= 3 && memcmp(conf_area, "UBS", 3) == 0) {
-		char *init_conf_area = conf_area;
-		// Extract the block configuration
-		ret = parse_block_config(&conf_area, size, &bconf);
-		if (ret != 0) {
-			goto get_env_vars_error_free;
-		}
-		if (!bconf) {
-			fprintf(stderr, "Warning: No configuration for block mounts\n");
-		}
-		size -= conf_area - init_conf_area;
+	init_conf_area = conf_area;
+	ret = parse_block_config(&conf_area, size, &bconf);
+	if (ret != 0) {
+		goto get_env_vars_error_free;
 	}
+	if (!bconf) {
+		fprintf(stderr, "Warning: No configuration for block mounts\n");
+	}
+	size -= conf_area - init_conf_area;
 
 	DEBUG_PRINT("Checking for network configuration\n");
-	// Check if the special string "UNS" is present
-	// which means that now starts the network configuration
-	if (size >= 3 && memcmp(conf_area, "UNS", 3) == 0) {
-		char *init_conf_area = conf_area;
+	init_conf_area = conf_area;
+	ret = parse_net_config(&conf_area, size, &nconf);
+	if (ret != 0) {
+		goto get_env_vars_error_free;
+	}
+	size -= conf_area - init_conf_area;
 
-		ret = parse_net_config(&conf_area, size, &nconf);
-		if (ret != 0) {
-			goto get_env_vars_error_free;
-		}
-		size -= conf_area - init_conf_area;
+	// Unexpected data fails closed and stops the application start.
+	ret = check_padding(conf_area, size);
+	if (ret != 0) {
+		fprintf(stderr, "Invalid format of configuration. Unexpected data after the last list\n");
+		goto get_env_vars_error_free;
 	}
 
 	econf = malloc(sizeof(struct app_exec_config));

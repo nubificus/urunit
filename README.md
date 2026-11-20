@@ -106,6 +106,15 @@ MSK: <netmask>
 UNE
 ```
 
+`urunit` accepts only this layout, as `urunc` writes it. Every line, including
+the last one, ends with a newline. The `UES`, `UCS` and `UBS` sections are
+required and appear in the order above, while the `UNS` section is optional. A
+section with no entries has only its two marker lines. Inside `UCS`, `UID`,
+`GID` and `WD` appear exactly once and in this order. After the last section,
+the file may only continue with a `PAD` line and further newlines, which
+`urunc` writes to fill a raw device. A configuration that breaks these rules
+stops the application start.
+
 Inside the `UCS` section, the application command is optional: `ARC` holds the
 number of arguments and is followed by exactly that many `ARV` lines, one per
 argument, each taken verbatim. It is used when `urunit` is started without a
@@ -113,8 +122,9 @@ command line, in which case the command from the configuration is executed.
 
 The `UNS` section is optional and provides the network configuration for
 guests that can not get it from the kernel command line: `IP` is the IPv4
-address, `GW` the gateway and `MSK` the netmask. An empty value (e.g. `IP:`)
-leaves the field unset.
+address, `GW` the gateway and `MSK` the netmask. Each field is optional, but
+the fields that are present keep this order and appear at most once. A missing
+field or an empty value (e.g. `IP:`) leaves the field unset.
 
 ## Installation
 
