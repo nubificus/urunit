@@ -123,8 +123,10 @@ must not be empty.
 
 Each line of the `UES` section is one environment variable in the form
 `NAME=VALUE`. `NAME` must not be empty, but `VALUE` may be. A repeated `NAME`
-is passed to the application as is. An empty `UES` section leaves the
-application with the environment of `urunit`.
+is passed to the application as is, except `PATH`: `urunit` passes only the
+last `PATH`, as runc does, and uses it to find the application. Unlike
+`urunit`, runc passes only the last value of every other repeated `NAME` too.
+An empty `UES` section leaves the application with the environment of `urunit`.
 
 Inside the `UCS` section, the application command is optional: `ARC` holds the
 number of arguments and is followed by exactly that many `ARV` lines, one per

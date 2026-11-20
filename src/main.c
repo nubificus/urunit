@@ -403,7 +403,8 @@ static inline int read_field(char **position, ro_buf end, ro_buf key, char **fie
 // parse_envs: Parses a list with one string in every line. The list should begin
 // with the special string "UES" and each line should contain an environment
 // variable as NAME=VALUE, with a non-empty NAME. A repeated NAME is kept, in
-// order. The last line in the list should be the special string "UEE"
+// order, except PATH: only the last PATH is kept, after the other entries.
+// The last line in the list should be the special string "UEE"
 // Given such a list, it constructs an array of pointers to strings where each
 // pointer points to a single environment variable. The array is properly
 // formatted to be passed as the environment variables table at execve and friends.
@@ -417,7 +418,8 @@ static inline int read_field(char **position, ro_buf end, ro_buf key, char **fie
 //			"UEE" record.
 // 2. max_sz:		The max possible size of the list.
 // 3. app_envs:		Receives the environment variables. The caller frees
-//			app_envs->vars.
+//			app_envs->vars. app_envs->path points to the PATH entry,
+//			or is NULL without one.
 //
 // Return value:
 // 0 if the list was parsed.
@@ -432,6 +434,7 @@ int parse_envs(char **const string_area, size_t max_sz, struct env_list *const a
 	ro_buf end = *string_area + max_sz;
 	char *next = *string_area;
 	size_t record_len = 0;
+	size_t kept = 0;
 	size_t i = 0;
 	int ret = 0;
 
@@ -476,16 +479,14 @@ int parse_envs(char **const string_area, size_t max_sz, struct env_list *const a
 		if (eq == NULL || eq == tmp_env) {
 			goto parse_envs_free;
 		}
-		// Store the environment variable
 		DEBUG_PRINTF("Found env %s\n", tmp_env);
-		env_vars[i] = tmp_env;
-		// If we have not found PATH yet,
-		// check if the current environment variable is PATH.
-		if (!path) {
-			if (compare_field(tmp_env, record_len, "PATH=")) {
-				DEBUG_PRINTF("Found PATH env %s\n", tmp_env);
-				path = tmp_env;
-			}
+		// runc passes only the last PATH. A later PATH replaces an
+		// earlier one here, and the last one is stored after the loop.
+		if (compare_field(tmp_env, record_len, "PATH=")) {
+			DEBUG_PRINTF("Found PATH env %s\n", tmp_env);
+			path = tmp_env;
+		} else {
+			env_vars[kept++] = tmp_env;
 		}
 		i++;
 		ret = get_record_len(next, end, &record_len);
@@ -497,10 +498,15 @@ int parse_envs(char **const string_area, size_t max_sz, struct env_list *const a
 		goto parse_envs_free;
 	}
 	*string_area = next + record_len + 1;
-	// Add NULL to indicate the end of the table with environment variables.
-	// An empty list has no table.
+	// Add the last PATH and the NULL that ends the table. Every skipped
+	// PATH left a slot free, so both fit. Unlike runc, the PATH moves to
+	// the end, which changes the order but not what getenv returns. An
+	// empty list has no table.
 	if (env_vars) {
-		env_vars[i] = NULL;
+		if (path) {
+			env_vars[kept++] = path;
+		}
+		env_vars[kept] = NULL;
 	}
 	app_envs->vars = env_vars;
 	app_envs->path = path;
