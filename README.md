@@ -84,25 +84,26 @@ The supported format of the configuration file is the following:
 
 ```
 UES
-/* list of environment variables */
+<NAME>=<VALUE>
+...
 UEE
 UCS
-UID: <uid_for_the_application>
-GID: <gid_for_the_application>
-WD:  <working_directory>
-ARC: <number_of_application_arguments>
-ARV: <application_argument>
+UID:<uid_for_the_application>
+GID:<gid_for_the_application>
+WD:<working_directory>
+ARC:<number_of_application_arguments>
+ARV:<application_argument>
 ...
 UCE
 UBS
-ID: <serial_id>
-MP: <mountpoint>
+ID:<serial_id>
+MP:<mountpoint>
 ...
 UBE
 UNS
-IP:  <ipv4_address>
-GW:  <gateway>
-MSK: <netmask>
+IP:<ipv4_address>
+GW:<gateway>
+MSK:<netmask>
 UNE
 ```
 
@@ -110,10 +111,20 @@ UNE
 the last one, ends with a newline. The `UES`, `UCS` and `UBS` sections are
 required and appear in the order above, while the `UNS` section is optional. A
 section with no entries has only its two marker lines. Inside `UCS`, `UID`,
-`GID` and `WD` appear exactly once and in this order. After the last section,
-the file may only continue with a `PAD` line and further newlines, which
-`urunc` writes to fill a raw device. A configuration that breaks these rules
-stops the application start.
+`GID` and `WD` appear exactly once and in this order, and `WD` is an absolute
+path. After the last section, the file may only continue with a `PAD` line and
+further newlines, which `urunc` writes to fill a raw device. A configuration
+that breaks these rules stops the application start.
+
+A value starts right after the `:` and is taken verbatim, so a space after
+the `:` becomes part of the value. `UID`, `GID` and `ARC` hold unsigned
+decimal numbers that fit in 32 bits, written with digits only. `ID` and `MP`
+must not be empty.
+
+Each line of the `UES` section is one environment variable in the form
+`NAME=VALUE`. `NAME` must not be empty, but `VALUE` may be. A repeated `NAME`
+is passed to the application as is. An empty `UES` section leaves the
+application with the environment of `urunit`.
 
 Inside the `UCS` section, the application command is optional: `ARC` holds the
 number of arguments and is followed by exactly that many `ARV` lines, one per

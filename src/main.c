@@ -402,7 +402,8 @@ static inline int read_field(char **position, ro_buf end, ro_buf key, char **fie
 
 // parse_envs: Parses a list with one string in every line. The list should begin
 // with the special string "UES" and each line should contain an environment
-// variable. The last line in the list should be the special string "UEE"
+// variable as NAME=VALUE, with a non-empty NAME. A repeated NAME is kept, in
+// order. The last line in the list should be the special string "UEE"
 // Given such a list, it constructs an array of pointers to strings where each
 // pointer points to a single environment variable. The array is properly
 // formatted to be passed as the environment variables table at execve and friends.
@@ -421,12 +422,13 @@ static inline int read_field(char **position, ro_buf end, ro_buf key, char **fie
 // Return value:
 // 0 if the list was parsed.
 // -1 if the list is missing or invalid: the first record is not exactly
-// "UES", the "UEE" record is missing, or the allocation failed. string_area
-// and app_envs stay intact.
+// "UES", an entry has no '=' or an empty NAME, the "UEE" record is missing,
+// or the allocation failed. string_area and app_envs stay intact.
 int parse_envs(char **const string_area, size_t max_sz, struct env_list *const app_envs) {
 	size_t total_envs = 0;
 	char **env_vars = NULL;
 	char *path = NULL;
+	char *eq = NULL;
 	ro_buf end = *string_area + max_sz;
 	char *next = *string_area;
 	size_t record_len = 0;
@@ -467,6 +469,13 @@ int parse_envs(char **const string_area, size_t max_sz, struct env_list *const a
 
 		next += record_len + 1;
 		tmp_env[record_len] = '\0';
+		// An entry without '=' or with an empty NAME would reach execve,
+		// but getenv could never find it. Such an entry fails closed
+		// and stops the application start.
+		eq = memchr(tmp_env, '=', record_len);
+		if (eq == NULL || eq == tmp_env) {
+			goto parse_envs_free;
+		}
 		// Store the environment variable
 		DEBUG_PRINTF("Found env %s\n", tmp_env);
 		env_vars[i] = tmp_env;
@@ -507,44 +516,48 @@ parse_envs_free:
 	return -1;
 }
 
-// get_uint_val: Converst the value of "KEY: VALUE" string  to uint32_t
+// get_uint_val: Converts the value of a "KEY:VALUE" string to uint32_t.
 //
 // Arguments:
-// 1. str:	The string to convert in the form "KEY: VAL"
-// 2. value:	A pointer to uint32_t where the converted value will get stored.
+// 1. str:	The string to convert, in the form "KEY:VALUE".
+// 2. value:	The address that receives the converted value.
 //
 // Return value:
-// On success 0 is returned and value contains the coverted value.
-// On failure, -1 is returned and value stays intact.
+// On success, 0 is returned and value holds the converted number.
+// On failure, -1 is returned and value stays intact: str has no ':', the
+// value is empty, does not start with a digit, has trailing characters or
+// does not fit in uint32_t.
 int get_uint_val(char *str, uint32_t *value) {
-	size_t str_sz = strlen(str);
 	char *val_str = strchr(str, ':');
 	unsigned long val = 0;
 	char *end = NULL;
 
 	if (val_str == NULL) {
 		// We could not find the beginning of the value string.
-		fprintf(stderr, "Failed to find ':' character in %s\n", str);
-		return -1;
-	}
-
-	// strchr will return a pointer to ':', but we need to move passed
-	// ':', hence +1 character.
-	if (val_str + 1 >= str + str_sz) {
-		// We can not go over the string. Something is wrong
-		fprintf(stderr, "Failed to find value after ':' in %s\n", str);
+		fprintf(stderr, "Failed to find ':' character\n");
 		return -1;
 	}
 	val_str ++;
 
-	// strtoul can take care of spaces.
+	// strtoul skips leading white space and accepts a sign, turning "-1"
+	// into ULONG_MAX. urunc writes only digits, so the value must start
+	// with one. An empty value fails here too, on the terminating '\0'.
+	if (*val_str < '0' || *val_str > '9') {
+		fprintf(stderr, "Failed to find a number after ':'\n");
+		return -1;
+	}
+	// strtoul does not clear errno on success, so a stale ERANGE would
+	// reject a valid value.
+	errno = 0;
 	val = strtoul(val_str, &end, 10);
+	// A 64-bit unsigned long holds values above UINT32_MAX without ERANGE,
+	// so errno alone does not describe the failure.
 	if (errno == ERANGE || val > UINT32_MAX) {
-		perror("Convert string to uint32_t");
+		fprintf(stderr, "Value does not fit in uint32_t\n");
 		return -1;
 	}
 	if (*end != '\0') {
-		fprintf(stderr, "Failed to convert %s to unit32_t. Got trailing character %c\n", val_str, *end);
+		fprintf(stderr, "Failed to convert the value to uint32_t. Got trailing characters\n");
 		return -1;
 	}
 
@@ -553,41 +566,34 @@ int get_uint_val(char *str, uint32_t *value) {
 	return 0;
 }
 
-// get_string_val: Returns the string value of "KEY: VALUE" strings.
+// get_string_val: Returns the value of a "KEY:VALUE" string. urunc writes
+// the value right after the ':', so the value is taken verbatim, as for ARV,
+// and white space after the ':' is part of the value.
 //
 // Arguments:
-// 1. str:	The whole string in the form "KEY: VALUE"
-// 2. value:	A pointer which will point to the beginning of the VALUE
+// 1. str:	The string, in the form "KEY:VALUE".
+// 2. value:	Receives the start of the value, which points into str.
 //
 // Return value:
-// On success 0 is returned and value points to the beginning of VALUE
-// On failure, -1 is returned and value stays intact.
+// On success, 0 is returned.
+// On failure, -1 is returned and value stays intact: str has no ':' or the
+// value is empty. Nothing is printed, because only the caller knows whether
+// an empty value is an error (WD) or means "not set" (UNS fields).
 int get_string_val(char *str, char **value) {
-	size_t str_sz = strlen(str);
 	char *val_str = strchr(str, ':');
 
 	if (val_str == NULL) {
 		// We could not find the beginning of the value string.
-		fprintf(stderr, "Failed to find ':' character in %s\n", str);
 		return -1;
 	}
-
-	// strchr will return a pointer to ':', but we need to move pass this character
-	// and until we find a non-space value.
 	val_str++;
-	while ((val_str < str + str_sz) && *val_str != '\0') {
-		if (!isspace(*val_str)) {
-			*value = val_str;
 
-			return 0;
-		}
-		val_str++;
+	if (*val_str == '\0') {
+		return -1;
 	}
+	*value = val_str;
 
-	// We can not go over the string. Something is wrong
-	fprintf(stderr, "Failed to find value after ':' in %s\n", str);
-
-	return -1;
+	return 0;
 }
 
 // parse_process_config: Parses the application execution environment
@@ -595,7 +601,7 @@ int get_string_val(char *str, char **value) {
 // UCS
 // UID:<uid>
 // GID:<gid>
-// WD:<working directory>
+// WD:<working directory>         (an absolute path)
 // ARC:<number of arguments>      (optional, followed by ARC lines of)
 // ARV:<argument>                 (taken verbatim)
 // UCE
@@ -667,6 +673,13 @@ int parse_process_config(char **const string_area, size_t max_sz, struct process
 	ret = get_string_val(field, &(conf->wdir));
 	if (ret != 0) {
 		fprintf(stderr, "Failed to retrieve WD information from %s\n", field);
+		goto parse_process_config_free;
+	}
+	// The OCI spec requires an absolute cwd. get_string_val rejects an empty
+	// value, so the first byte exists. A relative WD fails closed and stops
+	// the application start.
+	if (conf->wdir[0] != '/') {
+		fprintf(stderr, "WD is not an absolute path\n");
 		goto parse_process_config_free;
 	}
 
@@ -793,13 +806,14 @@ int parse_net_config(char **const string_area, size_t max_sz, struct net_config 
 	// A missing field and an empty value (e.g. "IP:") both mean the field
 	// is not set. read_field leaves next intact when the record has another
 	// key, so the same record is tried against the next key, and a record
-	// that matches no key fails at "UNE".
+	// that matches no key fails at "UNE". After read_field matched the key,
+	// get_string_val fails only on an empty value and leaves the field NULL.
 	ret = read_field(&next, end, "IP:", &field);
 	if (ret == 0) {
 		ret = get_string_val(field, &(conf->ip));
 		if (ret != 0) {
 			conf->ip = NULL;
-			fprintf(stderr, "Failed to retrieve IP information from %s\n", field);
+			DEBUG_PRINT("IP is not set\n");
 		}
 	}
 	ret = read_field(&next, end, "GW:", &field);
@@ -807,7 +821,7 @@ int parse_net_config(char **const string_area, size_t max_sz, struct net_config 
 		ret = get_string_val(field, &(conf->gateway));
 		if (ret != 0) {
 			conf->gateway = NULL;
-			fprintf(stderr, "Failed to retrieve GW information from %s\n", field);
+			DEBUG_PRINT("GW is not set\n");
 		}
 	}
 	ret = read_field(&next, end, "MSK:", &field);
@@ -815,7 +829,7 @@ int parse_net_config(char **const string_area, size_t max_sz, struct net_config 
 		ret = get_string_val(field, &(conf->mask));
 		if (ret != 0) {
 			conf->mask = NULL;
-			fprintf(stderr, "Failed to retrieve MSK information from %s\n", field);
+			DEBUG_PRINT("MSK is not set\n");
 		}
 	}
 
@@ -901,8 +915,8 @@ read_block_entry_free:
 // parse_block_config: Parses the block volume list, a list with the
 // following format:
 // UBS
-// ID: <serial_id>
-// MP: <mount_point>
+// ID:<serial_id>
+// MP:<mount_point>
 // ...
 // UBE
 // Every volume is an ID record followed by an MP record. It alters the given
@@ -1131,7 +1145,7 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 		goto get_env_vars_error_free;
 	}
 	if (!app_envs.vars) {
-		fprintf(stderr, "Warning: No environment variables found in the configuration\n");
+		DEBUG_PRINT("No environment variables in the configuration\n");
 	}
 	size -= conf_area - init_conf_area;
 
@@ -1150,7 +1164,7 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 		goto get_env_vars_error_free;
 	}
 	if (!bconf) {
-		fprintf(stderr, "Warning: No configuration for block mounts\n");
+		DEBUG_PRINT("No block volumes in the configuration\n");
 	}
 	size -= conf_area - init_conf_area;
 
