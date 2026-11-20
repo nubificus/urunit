@@ -55,12 +55,23 @@
 #define STATUS_MAX 255
 #define STATUS_MIN 0
 
+// ro_buf: A read-only pointer to read-only characters.
+typedef const char *const ro_buf;
+
 struct process_config {
 	uint32_t uid;
 	uint32_t gid;
 	char     *wdir;
 	uint32_t argc;
 	char     **argv;
+};
+
+// env_list: The environment variables from the configuration. vars ends
+// with NULL, or is NULL for an empty list. path points to the PATH entry in
+// vars, or is NULL when there is none.
+struct env_list {
+	char **vars;
+	char *path;
 };
 
 struct app_exec_config {
@@ -139,8 +150,8 @@ char *read_exact_size(FILE *f, size_t sz) {
 	char *buffer = NULL;
 
 	// Allocate one extra byte for a trailing NUL so the buffer is a valid
-	// C string; the section parsers (strtok) and the memcmp probes in
-	// get_config_from_file rely on it, as read_raw_device already does.
+	// C string, as read_raw_device already does. The parsers stop at the
+	// buffer size and do not need it, so the NUL is defence in depth.
 	buffer = malloc(sz + 1);
 	if (!buffer) {
 		fprintf(stderr, "Failed to allocate memory for file contents\n");
@@ -231,30 +242,128 @@ char *read_file_and_size(char *file, size_t *size) {
 	return buf;
 }
 
-// measure_tokens: Measures how many tokens found in a string, searching at most
-// max_size bytes.
+// get_record_len: Measures the record that starts at the position. A record
+// ends with a newline, which is not part of its length.
 //
 // Arguments:
-// 1. str_buf:	The string to search at
-// 2. max_size:	The max size of bytes to llok at the string
-// 3. tok:	The character to search for.
+// 1. position:		The start of the record.
+// 2. end:		The end of the configuration buffer.
+// 3. record_len:	Receives the length of the record, without the newline.
 //
 // Return value:
-// It returns the number of times the character was found.
-size_t measure_tokens(char *str_buf, size_t max_size, char tok) {
-	size_t i = 0;
-	size_t cnt = 0;
+// On success, 0 is returned and record_len holds the length. The next record
+// starts at position + record_len + 1.
+// On failure, -1 is returned and record_len stays intact: no newline is left
+// before end. urunc ends every record with a newline, so a last record
+// without one means a truncated file.
+static int get_record_len(ro_buf position, ro_buf end, size_t *const record_len) {
+	const char *nl = NULL;
 
-	// Keep searching till we reach the max_size or
-	// the end of string '\0'
-	while (i < max_size && str_buf[i] != 0) {
-		if (str_buf[i] == tok) {
-			cnt++;
+	if (position >= end) {
+		return -1;
+	}
+	nl = memchr(position, '\n', (size_t)(end - position));
+	if (nl == NULL) {
+		return -1;
+	}
+	*record_len = (size_t)(nl - position);
+
+	return 0;
+}
+
+// compare_marker: Checks whether a record is the given section marker. A marker
+// is the whole record, so "UEEline2" is not the marker "UEE".
+//
+// Arguments:
+// 1. record:		The start of the record.
+// 2. record_len:	The length of the record.
+// 3. marker:		The marker, e.g. "UEE".
+//
+// Return value:
+// 1 if the record is the marker, 0 otherwise.
+static inline int compare_marker(ro_buf record, size_t record_len, ro_buf marker) {
+	return record_len == strlen(marker) && memcmp(record, marker, record_len) == 0;
+}
+
+// compare_field: Checks whether a record is the field with the given key. The
+// key includes its separator, so "WD:" does not match "WDIR:/x".
+//
+// Arguments:
+// 1. record:		The start of the record.
+// 2. record_len:	The length of the record.
+// 3. key:		The key of the field, e.g. "UID:" or "PATH=".
+//
+// Return value:
+// 1 if the record is the field, 0 otherwise.
+static inline int compare_field(ro_buf record, size_t record_len, ro_buf key) {
+	size_t key_len = strlen(key);
+
+	return record_len >= key_len && memcmp(record, key, key_len) == 0;
+}
+
+// count_records: Counts the records of a section, from the position up to
+// the end marker of the section.
+//
+// Arguments:
+// 1. position:		The first record after the start marker.
+// 2. end:		The end of the configuration buffer.
+// 3. end_marker:	The marker that ends the section, e.g. "UEE".
+// 4. count:		Receives the number of records before the end marker.
+//
+// Return value:
+// On success, 0 is returned and count holds the number of records. The count
+// is at most the buffer size, because every record ends with a newline.
+// On failure, -1 is returned and count stays intact: the end marker is
+// missing.
+static inline int count_records(ro_buf position, ro_buf end, ro_buf end_marker, size_t *const count) {
+	const char *next = position;
+	size_t record_len = 0;
+	size_t n = 0;
+	int ret = 0;
+
+	ret = get_record_len(next, end, &record_len);
+	while (ret == 0) {
+		if (compare_marker(next, record_len, end_marker)) {
+			*count = n;
+			return 0;
 		}
-		i++;
+		n++;
+		next += record_len + 1;
+		ret = get_record_len(next, end, &record_len);
 	}
 
-	return cnt;
+	return -1;
+}
+
+// skip_start_marker: Moves past the start marker of a section.
+//
+// Arguments:
+// 1. position:	The position of the section. On success, it moves past the
+//		start marker and its newline.
+// 2. end:	The end of the configuration buffer.
+// 3. marker:	The start marker, e.g. "UES".
+//
+// Return value:
+// On success, 0 is returned.
+// On failure, -1 is returned and position stays intact: the record at the
+// position is not exactly the marker, e.g. "XYZ" or "UESX", or has no
+// newline, e.g. a file that ends at "UES".
+static inline int skip_start_marker(char **position, ro_buf end, ro_buf marker) {
+	size_t record_len = 0;
+	int match = 0;
+	int ret = 0;
+
+	ret = get_record_len(*position, end, &record_len);
+	if (ret != 0) {
+		return -1;
+	}
+	match = compare_marker(*position, record_len, marker);
+	if (!match) {
+		return -1;
+	}
+	*position += record_len + 1;
+
+	return 0;
 }
 
 // parse_envs: Parses a list with one string in every line. The list should begin
@@ -265,87 +374,103 @@ size_t measure_tokens(char *str_buf, size_t max_size, char tok) {
 // formatted to be passed as the environment variables table at execve and friends.
 // It is important to note, that this function will alter the given list,
 // replacing the new line characters with the end of string '\0' character.
-// The funtion returns a dynamically allocated memory for storing the environment
-// variables array and the caller is responsible to free that memory.
+// The function allocates the array dynamically and the caller is responsible
+// to free that memory.
 //
 // Arguments:
-// 1. string_area:	The list with in the aformentioned format. If this function
-//			returns successfully, then this pointer will move after the end
-//			of the environment variable list, passed the end of The
-//			"UEE" string.
+// 1. string_area:	The position of the list. On success, it moves past the
+//			"UEE" record.
 // 2. max_sz:		The max possible size of the list.
-// 3. path_env:		A pointer to a string where a pointer to the PATH environment
-//			variable will get stored (if it is found).
+// 3. app_envs:		Receives the environment variables. The caller frees
+//			app_envs->vars.
 //
 // Return value:
-// It returns an array of strings, where each row points
-// to a single environment variable inside the initial list.
-// Also, if the environment variable PATH was found, then path_env
-// will point to the beginning of that string inside the list.
-char **parse_envs(char **string_area, size_t max_sz, char **path_env) {
+// 0 if the list was parsed.
+// -1 if the list is missing or invalid: the first record is not exactly
+// "UES", the "UEE" record is missing, or the allocation failed. string_area
+// and app_envs stay intact.
+int parse_envs(char **const string_area, size_t max_sz, struct env_list *const app_envs) {
 	size_t total_envs = 0;
-	// TODO: We might need to retrun a list here with the first
-	// element being NULL instead of returning NULL
 	char **env_vars = NULL;
-	uint8_t path_found = 0;
-	char *tmp_env = NULL;
+	char *path = NULL;
+	ro_buf end = *string_area + max_sz;
+	char *next = *string_area;
+	size_t record_len = 0;
 	size_t i = 0;
+	int ret = 0;
 
-	// Search how many new line characters we have in the list.
-	total_envs = measure_tokens(*string_area, max_sz, '\n');
-	DEBUG_PRINTF("Found %ld total lines in the environment variables list\n", total_envs);
-
-	// The list starts with "UES"
-	// which will not be stored and therefore, we can use this extra
-	// pointer for the end of the table (NULL), as execve and friends require.
-	// NOTE: If the list contains "UEE", we allocate one more pointer that
-	// is never used.
-	env_vars = malloc(total_envs * sizeof(char *));
-	if (!env_vars) {
-		fprintf(stderr, "Failed to allocate memory for environment variables\n");
-		return NULL;
+	ret = skip_start_marker(&next, end, "UES");
+	if (ret != 0) {
+		goto parse_envs_free;
 	}
 
-	tmp_env = strtok(*string_area, "\n");
-	// Discard the first string since it is the special string "UES"
-	// Also, it is safe to call strtok, even if there was no '\n', since it will
-	// return NULL again.
-	tmp_env = strtok(NULL, "\n");
-	while (tmp_env && i < total_envs) {
-		// Check if we reached the end of the environment variable list
-		if (memcmp(tmp_env, "UEE", 3) == 0) {
-			*string_area = tmp_env + 4; // 4 bytes for the "UEE" string
-			break;
+	ret = count_records(next, end, "UEE", &total_envs);
+	if (ret != 0) {
+		fprintf(stderr, "Invalid format of environment variable list. \"UEE\" was not found\n");
+		return -1;
+	}
+	DEBUG_PRINTF("Found %zu environment variables\n", total_envs);
+
+	// One more pointer ends the table with NULL, as execve and friends
+	// require. An empty list needs no table. The check keeps the size from
+	// wrapping, which a configuration of at least 1 GiB could do on a
+	// 32-bit guest.
+	if (total_envs >= SIZE_MAX / sizeof(char *)) {
+		fprintf(stderr, "Too many environment variables\n");
+		return -1;
+	}
+	if (total_envs > 0) {
+		env_vars = malloc((total_envs + 1) * sizeof(char *));
+		if (!env_vars) {
+			fprintf(stderr, "Failed to allocate memory for environment variables\n");
+			return -1;
 		}
+	}
+
+	ret = get_record_len(next, end, &record_len);
+	while (i < total_envs && ret == 0) {
+		char *tmp_env = next;
+
+		next += record_len + 1;
+		tmp_env[record_len] = '\0';
 		// Store the environment variable
 		DEBUG_PRINTF("Found env %s\n", tmp_env);
 		env_vars[i] = tmp_env;
 		// If we have not found PATH yet,
 		// check if the current environment variable is PATH.
-		if (!path_found) {
-			if (memcmp(tmp_env, "PATH=", 5) == 0) {
+		if (!path) {
+			if (compare_field(tmp_env, record_len, "PATH=")) {
 				DEBUG_PRINTF("Found PATH env %s\n", tmp_env);
-				*path_env = tmp_env;
-				path_found = 1;
+				path = tmp_env;
 			}
 		}
 		i++;
-		tmp_env = strtok(NULL, "\n");
+		ret = get_record_len(next, end, &record_len);
 	}
-	// Special case where malloc did not return NULL with 0 size,
-	// or no strings with '\n' found after the first occurance of '\n'.
-	// Both cases mean that we have no environment variables and hence
-	// we should return NULL.
-	if (i == 0) {
-		// free is safe here, since env_vars come from malloc and
-		// contains either NULL or address. Both cases are fine for free.
-		free(env_vars);
-		return NULL;
+	// count_records found every record up to "UEE", so the loop ends with
+	// next at the "UEE" record and record_len holding its length. A failed
+	// measure would leave both wrong, so treat it as an error.
+	if (ret != 0) {
+		goto parse_envs_free;
 	}
+	*string_area = next + record_len + 1;
 	// Add NULL to indicate the end of the table with environment variables.
-	env_vars[i] = NULL;
+	// An empty list has no table.
+	if (env_vars) {
+		env_vars[i] = NULL;
+	}
+	app_envs->vars = env_vars;
+	app_envs->path = path;
 
-	return env_vars;
+	return 0;
+
+parse_envs_free:
+	// env_vars is NULL until the table is allocated, so a missing or bad
+	// "UES" record can come here too.
+	free(env_vars);
+	fprintf(stderr, "Invalid format of environment variable list\n");
+
+	return -1;
 }
 
 // get_uint_val: Converst the value of "KEY: VALUE" string  to uint32_t
@@ -431,7 +556,8 @@ int get_string_val(char *str, char **value) {
 	return -1;
 }
 
-// parse_process_config: Parses a list with the following format:
+// parse_process_config: Parses the application execution environment
+// configuration, a list with the following format:
 // UCS
 // UID:<uid>
 // GID:<gid>
@@ -439,62 +565,72 @@ int get_string_val(char *str, char **value) {
 // ARC:<number of arguments>      (optional, followed by ARC lines of)
 // ARV:<argument>                 (taken verbatim)
 // UCE
-// It is important to note, that this function will alter the given list,
-// replacing the new line characters with the end of string '\0' character.
-// The funtion returns a dynamically allocated memory and the caller is
-// responsible to free that memory.
+// It alters the given list, replacing the new line characters with '\0', so
+// the strings in the result point into the configuration buffer.
 //
 // Arguments:
-// 1. string_area:	The list with in the aformentioned format.
+// 1. string_area:	The position of the list. On success, it moves past the
+//			"UCE" record.
 // 2. max_sz:		The max possible size of the list.
+// 3. pconf:		Receives the parsed configuration. The caller frees it
+//			and its argv array.
 //
 // Return value:
-// On success it returns a pointer to a dynamically allocated memory that
-// contains a process_config struct filled with the information
-// from the configuration.
-// Otherwise, NULL is returned
-struct process_config *parse_process_config(char **string_area, size_t max_sz) {
+// 0 if the list was parsed.
+// -1 if the list is missing or invalid: the first record is not exactly
+// "UCS", a value is invalid, the ARV records do not match ARC, the "UCE"
+// record is missing, or an allocation failed. string_area and pconf stay
+// intact.
+int parse_process_config(char **const string_area, size_t max_sz, struct process_config **const pconf) {
 	struct process_config *conf = NULL;
-	char *tmp_field = NULL;
+	ro_buf end = *string_area + max_sz;
+	char *next = *string_area;
+	size_t record_len = 0;
 	uint32_t found_argv = 0;
+	int ret = 0;
+
+	ret = skip_start_marker(&next, end, "UCS");
+	if (ret != 0) {
+		fprintf(stderr, "Invalid format of application execution environment configuration\n");
+		return -1;
+	}
 
 	conf = malloc(sizeof(struct process_config));
 	if (!conf) {
 		fprintf(stderr, "Failed to allocate memory for app execution environment config\n");
-		return NULL;
+		return -1;
 	}
 	memset(conf, 0, sizeof(struct process_config));
 	conf->wdir = NULL; // Sanity
 	conf->argv = NULL;
 	conf->argc = 0;
 
-	tmp_field = strtok(*string_area, "\n");
-	// Discard the first string since it is the special string "UCS"
-	// Also, it is safe to call strtok, even if there was no '\n', since it will
-	// return NULL again.
-	tmp_field = strtok(NULL, "\n");
-	while (tmp_field && ((size_t)(tmp_field - *string_area) < max_sz)) {
-		int ret = 0;
+	ret = get_record_len(next, end, &record_len);
+	while (ret == 0) {
+		char *tmp_field = next;
 
-		if (memcmp(tmp_field, "UID:", 4) == 0) {
+		next += record_len + 1;
+		tmp_field[record_len] = '\0';
+
+		if (compare_field(tmp_field, record_len, "UID:")) {
 			ret = get_uint_val(tmp_field, &(conf->uid));
 			if (ret != 0) {
 				fprintf(stderr, "Failed to retreive UID information from %s\n", tmp_field);
 				break;
 			}
-		} else 	if (memcmp(tmp_field, "GID", 3) == 0) {
+		} else 	if (compare_field(tmp_field, record_len, "GID:")) {
 			ret = get_uint_val(tmp_field, &(conf->gid));
 			if (ret != 0) {
 				fprintf(stderr, "Failed to retreive GID information from %s\n", tmp_field);
 				break;
 			}
-		} else 	if (memcmp(tmp_field, "WD", 2) == 0) {
+		} else 	if (compare_field(tmp_field, record_len, "WD:")) {
 			ret = get_string_val(tmp_field, &(conf->wdir));
 			if (ret != 0) {
 				fprintf(stderr, "Failed to retreive WD information from %s\n", tmp_field);
 				break;
 			}
-		} else if (memcmp(tmp_field, "ARC:", 4) == 0) {
+		} else if (compare_field(tmp_field, record_len, "ARC:")) {
 			// Number of arguments of the application command. It
 			// must precede the ARV entries.
 			uint32_t argc = 0;
@@ -504,11 +640,17 @@ struct process_config *parse_process_config(char **string_area, size_t max_sz) {
 				fprintf(stderr, "Failed to retrieve ARC information from %s\n", tmp_field);
 				break;
 			}
-			// Compute the element count in size_t. argc is uint32_t, so
-			// "argc + 1" alone is 32-bit unsigned and wraps to 0 for
-			// argc == UINT32_MAX, handing calloc a zero-size allocation
-			// that the following ARV writes would then overflow. In size_t
-			// the +1 cannot wrap, and an oversized count fails calloc below.
+			// Every ARV record takes at least "ARV:" and the newline,
+			// so a larger count cannot fit in the rest of the buffer.
+			// Check it before the allocation.
+			if ((size_t)argc > (size_t)(end - next) / (strlen("ARV:") + 1)) {
+				fprintf(stderr, "ARC is larger than the rest of the configuration\n");
+				break;
+			}
+			// The bound above already keeps "argc + 1" from wrapping. The
+			// size_t cast is a second guard: in 32 bits, argc == UINT32_MAX
+			// would wrap to 0, and the ARV writes would overflow the
+			// zero-size array.
 			conf->argv = calloc((size_t)argc + 1, sizeof(char *));
 			if (!conf->argv) {
 				fprintf(stderr, "Failed to allocate memory for the application arguments\n");
@@ -516,7 +658,7 @@ struct process_config *parse_process_config(char **string_area, size_t max_sz) {
 			}
 			conf->argc = argc;
 			found_argv = 0;
-		} else if (memcmp(tmp_field, "ARV:", 4) == 0) {
+		} else if (compare_field(tmp_field, record_len, "ARV:")) {
 			// One argument of the application command, taken verbatim
 			// (it may contain spaces or be empty).
 			if (conf->argv == NULL || found_argv >= conf->argc) {
@@ -527,24 +669,29 @@ struct process_config *parse_process_config(char **string_area, size_t max_sz) {
 			// an argument (except a new line which is not supported)
 			conf->argv[found_argv++] = tmp_field + 4;
 			DEBUG_PRINTF("Found argument %s\n", tmp_field + 4);
-		} else 	if (memcmp(tmp_field, "UCE", 3) == 0) {
+		} else 	if (compare_marker(tmp_field, record_len, "UCE")) {
 			if (conf->argv != NULL && found_argv != conf->argc) {
 				fprintf(stderr, "Expected %u arguments, found %u\n", conf->argc, found_argv);
 				break;
 			}
-			*string_area = tmp_field + 4; // 4 bytes for the "UCE" string
-			return conf;
+			*string_area = next;
+			*pconf = conf;
+			return 0;
 		}
-
-		tmp_field = strtok(NULL, "\n");
+		ret = get_record_len(next, end, &record_len);
 	}
 
+	// A field was invalid, the "UCE" record is missing, or the allocation
+	// failed. The message holds for all of them, and the detail comes
+	// before it.
+	fprintf(stderr, "Failed to parse the application execution environment configuration\n");
 	free(conf->argv);
 	free(conf);
-	return NULL;
+	return -1;
 }
 
-// parse_net_config: Parses a list with the following format:
+// parse_net_config: Parses the network configuration, a list with the
+// following format:
 // UNS
 // IP:<ipv4 address>
 // GW:<gateway>
@@ -552,24 +699,37 @@ struct process_config *parse_process_config(char **string_area, size_t max_sz) {
 // UNE
 // It is used by guests that can not get the network configuration from the
 // kernel command line (e.g. FreeBSD). It alters the given list, replacing the
-// new line characters with '\0'. The caller is responsible to free the
-// returned memory.
+// new line characters with '\0', so the strings in the result point into the
+// configuration buffer.
 //
 // Arguments:
-// 1. string_area:	The list with in the aformentioned format.
+// 1. string_area:	The position of the list. On success, it moves past the
+//			"UNE" record.
 // 2. max_sz:		The max possible size of the list.
+// 3. nconf:		Receives the parsed configuration. The caller frees it.
 //
 // Return value:
-// On success it returns a pointer to a dynamically allocated net_config.
-// Otherwise, NULL is returned
-struct net_config *parse_net_config(char **string_area, size_t max_sz) {
+// 0 if the list was parsed. A field with an empty value stays NULL.
+// -1 if the list is missing or invalid: the first record is not exactly
+// "UNS", the "UNE" record is missing, or the allocation failed. string_area
+// and nconf stay intact.
+int parse_net_config(char **const string_area, size_t max_sz, struct net_config **const nconf) {
 	struct net_config *conf = NULL;
-	char *tmp_field = NULL;
+	ro_buf end = *string_area + max_sz;
+	char *next = *string_area;
+	size_t record_len = 0;
+	int ret = 0;
+
+	ret = skip_start_marker(&next, end, "UNS");
+	if (ret != 0) {
+		fprintf(stderr, "Invalid format of network configuration\n");
+		return -1;
+	}
 
 	conf = malloc(sizeof(struct net_config));
 	if (!conf) {
 		fprintf(stderr, "Failed to allocate memory for network config\n");
-		return NULL;
+		return -1;
 	}
 	memset(conf, 0, sizeof(struct net_config));
 	// just for snaity
@@ -577,169 +737,258 @@ struct net_config *parse_net_config(char **string_area, size_t max_sz) {
 	conf->gateway = NULL;
 	conf->mask = NULL;
 
-	tmp_field = strtok(*string_area, "\n");
-	// Discard the first string since it is the special string "UNS"
-	tmp_field = strtok(NULL, "\n");
-	while (tmp_field && ((size_t)(tmp_field - *string_area) < max_sz)) {
-		int ret = 0;
+	ret = get_record_len(next, end, &record_len);
+	while (ret == 0) {
+		char *tmp_field = next;
+
+		next += record_len + 1;
+		tmp_field[record_len] = '\0';
 
 		// An empty value (e.g. "IP:") means the field is not set.
-		if (memcmp(tmp_field, "IP:", 3) == 0) {
+		if (compare_field(tmp_field, record_len, "IP:")) {
 			ret = get_string_val(tmp_field, &(conf->ip));
 			if (ret != 0) {
 				conf->ip = NULL;
 				fprintf(stderr, "Failed to retreive IP information from %s\n", tmp_field);
 			}
-		} else if (memcmp(tmp_field, "GW:", 3) == 0) {
+		} else if (compare_field(tmp_field, record_len, "GW:")) {
 			ret = get_string_val(tmp_field, &(conf->gateway));
 			if (ret != 0) {
 				conf->gateway = NULL;
 				fprintf(stderr, "Failed to retreive GW information from %s\n", tmp_field);
 			}
-		} else if (memcmp(tmp_field, "MSK:", 4) == 0) {
+		} else if (compare_field(tmp_field, record_len, "MSK:")) {
 			ret = get_string_val(tmp_field, &(conf->mask));
 			if (ret != 0) {
 				conf->mask = NULL;
 				fprintf(stderr, "Failed to retreive MSK information from %s\n", tmp_field);
 			}
-		} else if (memcmp(tmp_field, "UNE", 3) == 0) {
-			*string_area = tmp_field + 4; // 4 bytes for the "UNE" string
+		} else if (compare_marker(tmp_field, record_len, "UNE")) {
 			DEBUG_PRINTF("Found network config ip=%s gw=%s mask=%s\n",
 				     conf->ip ? conf->ip : "", conf->gateway ? conf->gateway : "",
 				     conf->mask ? conf->mask : "");
-			return conf;
+			*string_area = next;
+			*nconf = conf;
+			return 0;
 		}
-
-		tmp_field = strtok(NULL, "\n");
+		ret = get_record_len(next, end, &record_len);
 	}
 
+	fprintf(stderr, "Invalid format of network configuration. \"UNE\" was not found\n");
 	free(conf);
-	return NULL;
+	return -1;
 }
 
-// parse_block_config Parses a list with the following format:
+// read_block_entry: Builds one block entry from its ID record and the MP
+// record that follows it. It terminates both records in place, so the strings
+// in the entry point into the configuration buffer.
+//
+// Arguments:
+// 1. id:	The ID record, e.g. "ID:vol1".
+// 2. id_len:	The length of the ID record.
+// 3. mp:	The MP record, e.g. "MP:/data".
+// 4. mp_len:	The length of the MP record.
+// 5. entry:	Receives the new entry. The caller frees it.
+//
+// Return value:
+// On success, 0 is returned.
+// On failure, -1 is returned and entry stays intact: a key is not "ID:" and
+// "MP:", a value is empty, or the allocation failed.
+static int read_block_entry(char *const id, size_t id_len, char *const mp, size_t mp_len,
+			    struct block_config **const entry) {
+	struct block_config *bc = NULL;
+	int match = 0;
+	int ret = 0;
+
+	match = compare_field(id, id_len, "ID:") && compare_field(mp, mp_len, "MP:");
+	if (!match) {
+		fprintf(stderr, "Expected an ID followed by an MP\n");
+		return -1;
+	}
+	id[id_len] = '\0';
+	mp[mp_len] = '\0';
+
+	bc = malloc(sizeof(struct block_config));
+	if (!bc) {
+		fprintf(stderr, "Failed to allocate memory for a block entry\n");
+		goto read_block_entry_free;
+	}
+	bc->id = NULL;
+	bc->mountpoint = NULL;
+
+	ret = get_string_val(id, &(bc->id));
+	if (ret != 0) {
+		fprintf(stderr, "Failed to retrieve block ID from %s\n", id);
+		goto read_block_entry_free;
+	}
+	ret = get_string_val(mp, &(bc->mountpoint));
+	if (ret != 0) {
+		fprintf(stderr, "Failed to retrieve block mountpoint from %s\n", mp);
+		goto read_block_entry_free;
+	}
+	DEBUG_PRINTF("Found block entry with ID %s and MP %s\n", bc->id, bc->mountpoint);
+	*entry = bc;
+
+	return 0;
+
+read_block_entry_free:
+	// bc is NULL when the allocation failed, and free(NULL) does nothing.
+	free(bc);
+
+	return -1;
+}
+
+// parse_block_config: Parses the block volume list, a list with the
+// following format:
 // UBS
 // ID: <serial_id>
 // MP: <mount_point>
 // ...
 // UBE
-// It is important to note, that this function will alter the given list,
-// replacing the new line characters with the end of string '\0' character.
-// The funtion returns a dynamically allocated memory and the caller is
-// responsible to free that memory.
+// Every volume is an ID record followed by an MP record. It alters the given
+// list, replacing the new line characters with '\0', so the strings in the
+// result point into the configuration buffer.
 //
 // Arguments:
-// 1. string_area:	The list with the aformentioned format.
-// 2. max_sz:		The maximum size of the area to look for block config
+// 1. string_area:	The position of the list. On success, it moves past the
+//			"UBE" record.
+// 2. max_sz:		The maximum size of the area to look for block config.
+// 3. bconf:		Receives a NULL-terminated array of the volumes, or NULL
+//			when the list is empty. The caller frees every entry and
+//			the array.
 //
 // Return value:
-// On success it returns an array of block_config structs filled with the information
-// from the list.
-// Otherwise, NULL is returned
-struct block_config **parse_block_config(char **string_area, size_t max_sz) {
-	// TODO: We might need to retrun a list here with the first
-	// element being NULL instead of returning NULL
+// 0 if the list was parsed.
+// -1 if the list is missing or invalid: the first record is not exactly
+// "UBS", the "UBE" record is missing, an ID has no MP or an MP has no ID, a
+// value is empty, or an allocation failed. string_area and bconf stay
+// intact.
+int parse_block_config(char **const string_area, size_t max_sz, struct block_config ***const bconf) {
 	struct block_config **bentries = NULL;
-	char *tmp_field = NULL;
+	ro_buf end = *string_area + max_sz;
+	char *next = *string_area;
+	size_t record_len = 0;
 	size_t i = 0;
+	size_t fields = 0;
 	size_t total_entries = 0;
+	int ret = 0;
 
-	// Count the new line characters we have in the list.
-	// Since every block entry consist of 2 fields, the total number
-	// of entries derives from diving the number of new lines by 2.
-	total_entries = measure_tokens(*string_area, max_sz, '\n') / 2;
-	// If the list is correctly formatted it will start with "UBS"
-	// and end with "UBE". These special strings will not be stored,
-	// but they add up in the overall size, since they occupy one line each.
-	// However, we can use this extra entry in the array to mark the end of
-	// the array with NULL.
-	bentries = malloc(total_entries * sizeof(struct block_config *));
-	if (!bentries) {
-		fprintf(stderr, "Failed to allocate memory for block entries\n");
-		return NULL;
+	ret = skip_start_marker(&next, end, "UBS");
+	if (ret != 0) {
+		goto parse_block_config_free;
 	}
-	if (total_entries > 0)
-		bentries[0] = NULL;
-	DEBUG_PRINTF("Found %ld block entries\n", total_entries);
 
-	tmp_field = strtok(*string_area, "\n");
-	// Discard the first string since it is the special string "UBS"
-	// Also, it is safe to call strtok, even if there was no '\n', since it will
-	// return NULL again.
-	tmp_field = strtok(NULL, "\n");
-	while (tmp_field && i < total_entries) {
-		int ret = 0;
+	ret = count_records(next, end, "UBE", &fields);
+	if (ret != 0) {
+		goto parse_block_config_free;
+	}
+	// Every block entry takes two records, an ID followed by an MP, so an
+	// odd count means an ID without an MP or an MP without an ID.
+	if (fields % 2 != 0) {
+		fprintf(stderr, "Every ID needs an MP\n");
+		goto parse_block_config_free;
+	}
+	// One more entry ends the array with NULL. An empty list needs no
+	// array, and urunc writes one on every boot without volumes. The check
+	// keeps the size from wrapping, which a configuration of at least 2 GiB
+	// could do on a 32-bit guest.
+	total_entries = fields / 2;
+	if (total_entries >= SIZE_MAX / sizeof(struct block_config *)) {
+		fprintf(stderr, "Too many block volumes\n");
+		goto parse_block_config_free;
+	}
+	if (total_entries > 0) {
+		bentries = malloc((total_entries + 1) * sizeof(struct block_config *));
+		if (!bentries) {
+			fprintf(stderr, "Failed to allocate memory for block entries\n");
+			goto parse_block_config_free;
+		}
+	}
+	DEBUG_PRINTF("Found %zu block entries\n", total_entries);
 
-		// The first string should be "ID:"
-		if (memcmp(tmp_field, "ID:", 3) == 0) {
-			// If bentries[i] is not NULL then we never reached found
-			// MP entry in the config for this ID.
-			if (bentries[i]) {
-				fprintf(stderr, "Multiple ID entries without MP\n");
-				goto parse_block_config_free;
-			}
-			bentries[i] = malloc(sizeof(struct block_config));
-			if (!bentries[i]) {
-				fprintf(stderr, "Failed to allocate memory for a block entry\n");
-				goto parse_block_config_free;
-			}
-			bentries[i]->id = NULL;
-			bentries[i]->mountpoint = NULL;
+	ret = get_record_len(next, end, &record_len);
+	while (i < total_entries && ret == 0) {
+		char *id = next;
+		size_t id_len = record_len;
+		size_t mp_len = 0;
 
-			ret = get_string_val(tmp_field, &(bentries[i]->id));
-			if (ret != 0) {
-				fprintf(stderr, "Failed to retrieve block ID from %s\n", tmp_field);
-				free(bentries[i]);
-				goto parse_block_config_free;
-			}
-			DEBUG_PRINTF("Found block entry with ID %s\n", bentries[i]->id);
-		} else if (memcmp(tmp_field, "MP:", 3) == 0) {
-			ret = get_string_val(tmp_field, &(bentries[i]->mountpoint));
-			if (ret != 0) {
-				fprintf(stderr, "Failed to retrieve block mountpoint from %s\n", tmp_field);
-				// Remove the current entry
-				// because it was not properly formatted.
-				free(bentries[i]);
-				goto parse_block_config_free;
-			}
-			DEBUG_PRINTF("Found block entry with MP %s\n", bentries[i]->mountpoint);
-			i++;
-			bentries[i] = NULL;
-		} else 	if (memcmp(tmp_field, "UBE", 3) == 0) {
-			// 4 bytes for the "UBE" string
-			*string_area = tmp_field + 4;
+		next += id_len + 1;
+		ret = get_record_len(next, end, &mp_len);
+		if (ret != 0) {
 			break;
 		}
-		tmp_field = strtok(NULL, "\n");
+		ret = read_block_entry(id, id_len, next, mp_len, &bentries[i]);
+		if (ret != 0) {
+			goto parse_block_config_free;
+		}
+		next += mp_len + 1;
+		i++;
+		ret = get_record_len(next, end, &record_len);
 	}
+	// count_records found every record up to "UBE", so the loop ends with
+	// next at the "UBE" record and record_len holding its length. A failed
+	// measure would leave both wrong, so treat it as an error.
+	if (ret != 0) {
+		goto parse_block_config_free;
+	}
+	*string_area = next + record_len + 1;
+	// Add NULL to indicate the end of the table with block entries. An
+	// empty list has no table.
+	if (bentries) {
+		bentries[i] = NULL;
+	}
+	*bconf = bentries;
 
-	// Special case where malloc did not return NULL with 0 size,
-	// or none properly formatted block entries were found
-	// Both cases mean that we have no block entries and hence
-	// we should return NULL.
-	if (i == 0) {
-		// free is safe here, since bentries come from malloc and
-		// contains either NULL or an address. Both cases are fine for free.
-		free(bentries);
-		return NULL;
-	}
-	// In case of a malformed block config where we had an ID but no MP,
-	// then mountpoint will be NULL and we should free the allocated entry.
-	if (bentries[i] && !(bentries[i]->mountpoint)) {
-		free(bentries[i]);
-	}
-	// Add NULL to indicate the end of the table with block entries
-	bentries[i] = NULL;
-
-	return bentries;
+	return 0;
 
 parse_block_config_free:
+	// bentries is NULL and i is 0 until the array is allocated, so every
+	// error path can come here. The message holds for a format error and
+	// for a failed allocation, and the detail comes before it.
 	for (size_t j = 0; j < i; j++) {
 		free(bentries[j]);
 	}
 	free(bentries);
+	fprintf(stderr, "Failed to parse the block volume mounts\n");
 
-	return NULL;
+	return -1;
+}
+
+// free_block_config: Frees a block volume list from parse_block_config: every
+// entry and the array itself. The strings in the entries point into the
+// configuration buffer, so the owner of that buffer frees them.
+//
+// Arguments:
+// 1. bconf:	The NULL-terminated list, or NULL for an empty list.
+static void free_block_config(struct block_config **bconf) {
+	if (!bconf) {
+		return;
+	}
+	for (struct block_config **entry = bconf; *entry != NULL; entry++) {
+		free(*entry);
+	}
+	free(bconf);
+}
+
+// free_parsed_config: Frees what the parsers return for one configuration.
+// The strings point into the configuration buffer, so the owner of that
+// buffer frees them.
+//
+// Arguments:
+// 1. envs:	The environment table from parse_envs, or NULL.
+// 2. pconf:	The process configuration from parse_process_config, with its
+//		argv array, or NULL.
+// 3. bconf:	The block volume list from parse_block_config, or NULL.
+// 4. nconf:	The network configuration from parse_net_config, or NULL.
+static void free_parsed_config(char **envs, struct process_config *pconf, struct block_config **bconf,
+			       struct net_config *nconf) {
+	free(envs);
+	if (pconf) {
+		free(pconf->argv);
+	}
+	free(pconf);
+	free_block_config(bconf);
+	free(nconf);
 }
 
 // get_config_from_file: Reads the contents of <file> argumen and it parses the 
@@ -756,18 +1005,20 @@ parse_block_config_free:
 //
 // Return value:
 // On success it returns a pointer to an instance of a struct app_exec_config
-// ehich contains all the respective information for setting app the execution
-// environment of the application.
+// which contains all the respective information for setting up the execution
+// environment of the application. The caller frees the members with
+// free_parsed_config and then the structure. On failure, it returns NULL and
+// frees everything it allocated.
 struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
-	char **env_vars = NULL;
+	struct env_list app_envs = { NULL, NULL };
 	size_t size = 0;
 	char *buf = NULL;
-	char *path_env = NULL;
 	struct app_exec_config *econf = NULL;
 	struct process_config *pconf = NULL;
 	struct block_config **bconf = NULL;
 	struct net_config *nconf = NULL;
 	char *conf_area = NULL;
+	int ret = 0;
 
 	buf = read_file_and_size(file, &size);
 	if (!buf) {
@@ -783,17 +1034,12 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 	if (size >= 3 && memcmp(conf_area, "UES", 3) == 0) {
 		char *init_conf_area = conf_area;
 		// Extract the environment variables from the list
-		env_vars = parse_envs(&conf_area, size, &path_env);
-		if (!env_vars ) {
-			fprintf(stderr, "Warning: No environment variables found in the configuration\n");
-		}
-		// If the list was properly formatted, ending with "UEE"
-		// then string_area should differ from init_string_area
-		// Otherwise, the list was not properly formatted and
-		// we abort the parsing.
-		if (conf_area == init_conf_area) {
-			fprintf(stderr, "Invalid format of environment variable list. \"UEE\" was not found\n");
+		ret = parse_envs(&conf_area, size, &app_envs);
+		if (ret != 0) {
 			goto get_env_vars_error_free;
+		}
+		if (!app_envs.vars) {
+			fprintf(stderr, "Warning: No environment variables found in the configuration\n");
 		}
 		// Reduce the size of the config by the bytes parsed
 		// for the environment variables list.
@@ -807,16 +1053,8 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 	if (size >= 3 && memcmp(conf_area, "UCS", 3) == 0) {
 		char *init_conf_area = conf_area;
 		// Extract the environment variables from the list
-		pconf = parse_process_config(&conf_area, size);
-		if (!pconf ) {
-			fprintf(stderr, "Warning: No configuration for the application execution environment was found\n");
-		}
-		// If the list was properly formatted, ending with "UCE"
-		// then string_area should differ from init_string_area
-		// Otherwise, the list was not properly formatted and
-		// we abort the parsing.
-		if (conf_area == init_conf_area) {
-			fprintf(stderr, "Invalid format of application execution environment configuration\n");
+		ret = parse_process_config(&conf_area, size, &pconf);
+		if (ret != 0) {
 			goto get_env_vars_error_free;
 		}
 		// Reduce the size of the config by the bytes parsed
@@ -830,17 +1068,12 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 	if (size >= 3 && memcmp(conf_area, "UBS", 3) == 0) {
 		char *init_conf_area = conf_area;
 		// Extract the block configuration
-		bconf = parse_block_config(&conf_area, size);
-		if (!bconf ) {
-			fprintf(stderr, "Warning: No configuration for block mounts\n");
-		}
-		// If the list was properly formatted, ending with "UBE"
-		// then conf_area should differ from init_conf_area
-		// Otherwise, the list was not properly formatted and
-		// we abort the parsing.
-		if (conf_area == init_conf_area) {
-			fprintf(stderr, "Invalid format of block volume mounts\n");
+		ret = parse_block_config(&conf_area, size, &bconf);
+		if (ret != 0) {
 			goto get_env_vars_error_free;
+		}
+		if (!bconf) {
+			fprintf(stderr, "Warning: No configuration for block mounts\n");
 		}
 		size -= conf_area - init_conf_area;
 	}
@@ -851,12 +1084,8 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 	if (size >= 3 && memcmp(conf_area, "UNS", 3) == 0) {
 		char *init_conf_area = conf_area;
 
-		nconf = parse_net_config(&conf_area, size);
-		if (!nconf) {
-			fprintf(stderr, "Warning: No network configuration was found\n");
-		}
-		if (conf_area == init_conf_area) {
-			fprintf(stderr, "Invalid format of network configuration\n");
+		ret = parse_net_config(&conf_area, size, &nconf);
+		if (ret != 0) {
 			goto get_env_vars_error_free;
 		}
 		size -= conf_area - init_conf_area;
@@ -869,19 +1098,15 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 	}
 
 	*sbuf = buf;
-	econf->envs = env_vars;
-	econf->path_env = path_env;
+	econf->envs = app_envs.vars;
+	econf->path_env = app_envs.path;
 	econf->pr_conf = pconf;
 	econf->blk_conf = bconf;
 	econf->net_conf = nconf;
 	return econf;
 
 get_env_vars_error_free:
-	free(env_vars);
-	if (pconf)
-		free(pconf->argv);
-	free(pconf);
-	free(nconf);
+	free_parsed_config(app_envs.vars, pconf, bconf, nconf);
 	free(buf);
 	return NULL;
 }
@@ -1195,11 +1420,8 @@ int child_func(int argc, char *argv[]) {
 	// If we returned something went wrong
 child_func_free:
 	if (app_config) {
-		free(app_config->envs);
-		if (app_config->pr_conf)
-			free(app_config->pr_conf->argv);
-		free(app_config->pr_conf);
-		free(app_config->net_conf);
+		free_parsed_config(app_config->envs, app_config->pr_conf, app_config->blk_conf,
+				   app_config->net_conf);
 		free(app_config);
 	}
 	free(app_config_buf);
