@@ -62,7 +62,7 @@ jobs:
 
   build-urunit:
     needs: [get-changed-files]
-    name: Build and push urunit container images
+    name: Build urunit container images
     # A manual run always builds. paths-filter would compare a manual run on
     # main with the last commit only.
     if: >-
@@ -72,14 +72,18 @@ jobs:
       needs.get-changed-files.outputs.version == 'true' ||
       needs.get-changed-files.outputs.ci == 'true'
     # A called workflow cannot hold more than its caller grants, so this has
-    # to cover what build.yml declares.
+    # to cover what build.yml declares. GitHub still downgrades the token of
+    # a fork pull request to read-only.
     permissions:
       contents: read
-      packages: write
       id-token: write
     uses: ./.github/workflows/build.yml
+    secrets: inherit
     with:
       runner-archs: '["amd64", "arm64"]'
+      # A pull request only builds the images. Only a push to main or a
+      # manual run publishes, so no unmerged change reaches the registry.
+      push: ${{ github.event_name != 'pull_request' }}
       # Only a push to main publishes the version tag, never a pull request
       # that changes VERSION before the merge.
       version-tag: ${{ github.event_name == 'push' && needs.get-changed-files.outputs.version == 'true' }}

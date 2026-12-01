@@ -10,10 +10,24 @@ on:
         default: '["amd64", "arm64"]'
       registry:
         type: string
-        default: 'ghcr.io'
+        default: 'harbor.nbfc.io'
+      # Push and sign the images and publish the manifest list. Without
+      # push, the workflow only builds the images, as a check.
+      push:
+        type: boolean
+        default: false
       version-tag:
         type: boolean
         default: false
+    # Only a run with push needs the registry secrets, and a fork pull
+    # request gets none.
+    secrets:
+      GIT_CLONE_PAT:
+        required: false
+      harbor_user:
+        required: false
+      harbor_secret:
+        required: false
 
 permissions:
   contents: read
@@ -27,7 +41,6 @@ jobs:
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     permissions:
       contents: read # to check the repository out
-      packages: write # to push the images to GHCR
       id-token: write # to complete the identity challenge with sigstore/fulcio when running outside of PRs
     env:
       IMAGE_NAME: ${{ inputs.registry }}/${{ github.repository }}
@@ -46,20 +59,16 @@ jobs:
       - name: Checkout the repo
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
-      # GHCR rejects uppercase image names, while github.repository keeps
-      # the owner's case.
-      - name: Lowercase the image name
-        run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log into registry ${{ inputs.registry }}
+        if: inputs.push
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef
         with:
           registry: ${{ inputs.registry }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.harbor_user }}
+          password: ${{ secrets.harbor_secret }}
 
       - name: Extract Docker metadata
         id: meta
@@ -76,14 +85,16 @@ jobs:
           context: .
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          push: true
+          push: ${{ inputs.push }}
           file: "Dockerfile"
           provenance: false
 
       - name: Install cosign
+        if: inputs.push
         uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # main
 
       - name: Sign the published Docker image
+        if: inputs.push
         env:
           COSIGN_EXPERIMENTAL: "true"
           DIGEST: ${{steps.build-and-push.outputs.digest}}
@@ -101,7 +112,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read # to check the repository out
-      packages: write # to push the images to GHCR
       id-token: write # to complete the identity challenge with sigstore/fulcio when running outside of PRs
     env:
       IMAGE_NAME: ${{ inputs.registry }}/${{ github.repository }}
@@ -109,20 +119,16 @@ jobs:
       - name: Checkout the repo
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
-      # GHCR rejects uppercase image names, while github.repository keeps
-      # the owner's case.
-      - name: Lowercase the image name
-        run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log into registry ${{ inputs.registry }}
+        if: inputs.push
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef
         with:
           registry: ${{ inputs.registry }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.harbor_user }}
+          password: ${{ secrets.harbor_secret }}
 
       - name: Extract Docker metadata
         id: meta
@@ -141,13 +147,15 @@ jobs:
           platforms: freebsd/amd64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          push: true
+          push: ${{ inputs.push }}
           provenance: false
 
       - name: Install cosign
+        if: inputs.push
         uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # main
 
       - name: Sign the published Docker image
+        if: inputs.push
         env:
           COSIGN_EXPERIMENTAL: "true"
           DIGEST: ${{steps.build-and-push.outputs.digest}}
@@ -160,21 +168,16 @@ jobs:
 
   manifest:
     needs: [build-all, build-freebsd]
+    if: inputs.push
     runs-on: ubuntu-24.04
     permissions:
       contents: read # to check the repository out
-      packages: write # to push the images to GHCR
       id-token: write # to complete the identity challenge with sigstore/fulcio when running outside of PRs
     env:
       IMAGE_NAME: ${{ inputs.registry }}/${{ github.repository }}
     steps:
       - name: Checkout the repo
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
-
-      # GHCR rejects uppercase image names, while github.repository keeps
-      # the owner's case.
-      - name: Lowercase the image name
-        run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
 
       - name: Set short SHA
         run: echo "SHA_SHORT=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
@@ -183,8 +186,8 @@ jobs:
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef
         with:
           registry: ${{ inputs.registry }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.harbor_user }}
+          password: ${{ secrets.harbor_secret }}
 
       - name: Process runner architectures and create docker manifest
         id: create-manifest
