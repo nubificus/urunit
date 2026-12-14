@@ -91,6 +91,7 @@ UCS
 UID:<uid_for_the_application>
 GID:<gid_for_the_application>
 WD:<working_directory>
+TRM:<0_or_1>
 ARC:<number_of_application_arguments>
 ARV:<application_argument>
 ...
@@ -118,8 +119,8 @@ that breaks these rules stops the application start.
 
 A value starts right after the `:` and is taken verbatim, so a space after
 the `:` becomes part of the value. `UID`, `GID` and `ARC` hold unsigned
-decimal numbers that fit in 32 bits, written with digits only. `ID` and `MP`
-must not be empty.
+decimal numbers that fit in 32 bits, written with digits only. `TRM` holds `0`
+or `1`. `ID` and `MP` must not be empty.
 
 Each line of the `UES` section is one environment variable in the form
 `NAME=VALUE`. `NAME` must not be empty, but `VALUE` may be. A repeated `NAME`
@@ -132,6 +133,12 @@ Inside the `UCS` section, the application command is optional: `ARC` holds the
 number of arguments and is followed by exactly that many `ARV` lines, one per
 argument, each taken verbatim. It is used when `urunit` is started without a
 command line, in which case the command from the configuration is executed.
+
+`TRM` is also optional and comes after `WD`. Its name follows the `terminal`
+field of the OCI runtime spec. `urunc` writes `TRM:0` when the container has
+neither a terminal nor stdin attached, and `urunit` then gives the application
+`/dev/null` as stdin. Without `TRM`, or with `TRM:1`, the application keeps the
+console as stdin, so a container with stdin attached still gets its input.
 
 The `UNS` section is optional and provides the network configuration for
 guests that can not get it from the kernel command line: `IP` is the IPv4
