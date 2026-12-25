@@ -26,12 +26,20 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <linux/route.h>
 #include <netinet/in.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <linux/input.h>
+#include <signal.h>
+#include <sys/signalfd.h>
+#include <poll.h>
 
 #include "common.h"
 
 #define ETH0_IF "eth0"
+#define BITS_PER_ULONG (8 * sizeof(unsigned long))
 
 // read_block_dev_serial: Read the serial ID of a block device from the respective sysfs
 // entry.
@@ -149,7 +157,8 @@ int find_vblock_device_by_serial(const char *target_serial, char *device_path) {
 }
 
 // mount_special_fs: Mounts the special filesystems procfs and sysfs in /proc and
-// /sys respectively, plus a tmpfs on /tmp.
+// /sys respectively, plus a tmpfs on /tmp and, if nothing is mounted there yet,
+// a devtmpfs on /dev.
 //
 // Arguments:
 // No arguments.
@@ -157,6 +166,10 @@ int find_vblock_device_by_serial(const char *target_serial, char *device_path) {
 // Return value:
 // It returns 0 in success. Otherwise it returns 1.
 int mount_special_fs(void) {
+	struct stat root_st;
+	struct stat dev_st;
+	int root_ret = 0;
+	int dev_ret = 0;
 	int ret = 0;
 
 	ret = ensure_dir("/proc");
@@ -164,7 +177,7 @@ int mount_special_fs(void) {
 		return 1;
 	}
 	ret = mount("proc", "/proc", "proc", MS_NOSUID|MS_NOEXEC|MS_NODEV, NULL);
-	if (ret < 0) {
+	if (ret < 0 && errno != EBUSY) {
 		perror("mount /proc");
 		return 1;
 	}
@@ -174,7 +187,7 @@ int mount_special_fs(void) {
 		return 1;
 	}
 	ret = mount("sysfs", "/sys", "sysfs", 0, NULL);
-	if (ret < 0) {
+	if (ret < 0 && errno != EBUSY) {
 		perror("mount /sys");
 		return 1;
 	}
@@ -187,6 +200,21 @@ int mount_special_fs(void) {
 		if (ret < 0) {
 			perror("mount /tmp");
 		}
+	}
+
+	ret = ensure_dir("/dev");
+	if (ret < 0) {
+		return 0;
+	}
+	root_ret = stat("/", &root_st);
+	dev_ret = stat("/dev", &dev_st);
+	if (root_ret == 0 && dev_ret == 0 && root_st.st_dev != dev_st.st_dev) {
+		DEBUG_PRINT("/dev is already mounted\n");
+		return 0;
+	}
+	ret = mount("dev", "/dev", "devtmpfs", MS_NOSUID, "mode=0755");
+	if (ret < 0) {
+		perror("mount /dev");
 	}
 
 	return 0;
@@ -457,4 +485,195 @@ int configure_network(struct net_config *net) {
 void request_reboot(void) {
 	syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
 		LINUX_REBOOT_CMD_RESTART, NULL);
+}
+
+// has_key: Check for a key in the key capabilities of an input device, as sysfs
+// prints them: hex words of an unsigned long each, with the highest one first.
+static int has_key(const char *caps, unsigned int key) {
+	const char *word = caps + strlen(caps);
+	size_t skip = key / BITS_PER_ULONG;
+
+	while (word > caps) {
+		if (word[-1] == ' ') {
+			if (skip == 0) {
+				break;
+			}
+			skip--;
+		}
+		word--;
+	}
+	if (skip > 0) {
+		return 0;
+	}
+
+	return (strtoul(word, NULL, 16) >> (key % BITS_PER_ULONG)) & 1UL;
+}
+
+// is_power_button: Check if an input device reports KEY_POWER. A keyboard can
+// report it too, but in contrast to a power button it also has letter keys.
+static int is_power_button(const char *event_name) {
+	char path[PATH_MAX] = { 0 };
+	char caps[256] = { 0 };
+	char *line = NULL;
+	FILE *fp = NULL;
+	int ret = 0;
+
+	ret = snprintf(path, sizeof(path), "/sys/class/input/%s/device/capabilities/key", event_name);
+	if (ret < 0 || (size_t)ret >= sizeof(path)) {
+		return 0;
+	}
+	fp = fopen(path, "r");
+	if (!fp) {
+		return 0;
+	}
+	line = fgets(caps, sizeof(caps), fp);
+	fclose(fp);
+	if (!line) {
+		return 0;
+	}
+
+	return has_key(caps, KEY_POWER) && !has_key(caps, KEY_A);
+}
+
+// open_power_button: Find the power button of the guest (the ACPI one on x86,
+// the gpio-keys one on arm64) through sysfs and open its device.
+//
+// Return value:
+// The non-blocking, close-on-exec fd of the power button, or -1 if there is none.
+int open_power_button(void) {
+	char path[PATH_MAX] = { 0 };
+	struct dirent *ent = NULL;
+	DIR *dir = NULL;
+	int fd = -1;
+	int ret = 0;
+
+	dir = opendir("/sys/class/input");
+	if (!dir) {
+		DEBUG_PRINTF("opendir /sys/class/input: %s\n", strerror(errno));
+		return -1;
+	}
+	for (ent = readdir(dir); ent != NULL; ent = readdir(dir)) {
+		ret = strncmp(ent->d_name, "event", 5);
+		if (ret != 0) {
+			continue;
+		}
+		ret = is_power_button(ent->d_name);
+		if (!ret) {
+			continue;
+		}
+		ret = snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+		if (ret > 0 && (size_t)ret < sizeof(path)) {
+			DEBUG_PRINTF("Found power button at %s\n", path);
+			fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		}
+		break;
+	}
+	closedir(dir);
+	if (fd < 0) {
+		DEBUG_PRINT("No power button input device could be opened\n");
+	}
+
+	return fd;
+}
+
+// setup_signalfd: Block the signals of fill_parent_sigset in the calling thread
+// and store in sfd a signalfd that delivers them as readable events. Must be
+// called before forking the app, so that no SIGCHLD is missed. The fd is
+// non-blocking and close-on-exec.
+//
+// Return value:
+// 0 on success, or -1 on error.
+int setup_signalfd(int *sfd) {
+	sigset_t mask;
+	int ret = 0;
+
+	ret = fill_parent_sigset(&mask);
+	if (ret < 0) {
+		return -1;
+	}
+	ret = sigprocmask(SIG_BLOCK, &mask, NULL);
+	if (ret < 0) {
+		perror("sigprocmask block");
+		return -1;
+	}
+
+	ret = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+	if (ret < 0) {
+		perror("signalfd");
+		return -1;
+	}
+	*sfd = ret;
+
+	return 0;
+}
+
+// disable_cad: Ask the kernel to deliver a guest Ctrl+Alt+Del as SIGINT to PID 1
+// instead of triggering an immediate reboot. Firecracker's SendCtrlAltDel
+// (x86 only) reaches the guest this way. No observable effect on arm64/QEMU.
+//
+// Return value:
+// 0 on success, or -1 on error.
+int disable_cad(void) {
+	int ret = 0;
+
+	ret = syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+		      LINUX_REBOOT_CMD_CAD_OFF, NULL);
+	if (ret < 0) {
+		perror("reboot CAD_OFF");
+		return -1;
+	}
+
+	return 0;
+}
+
+// wait_for_event: Wait up to timeout_ms, or forever if it is negative, for one
+// event from the signalfd (child exits, SIGINT) or from the power button.
+//
+// Return value:
+// The event that arrived.
+enum guest_event wait_for_event(struct event_fds *fds, int timeout_ms) {
+	const short error_events = POLLERR | POLLHUP | POLLNVAL;
+	struct pollfd pfds[2] = { { fds->sfd, POLLIN, 0 }, { fds->btn_fd, POLLIN, 0 } };
+	struct signalfd_siginfo si;
+	struct input_event ev;
+	ssize_t n = 0;
+	int ret = 0;
+
+	ret = poll(pfds, 2, timeout_ms);
+	if (ret == 0) {
+		return EVENT_TIMEOUT;
+	}
+	if (ret < 0) {
+		if (errno == EINTR) {
+			return EVENT_NONE;
+		}
+		perror("poll");
+		return EVENT_ERROR;
+	}
+
+	if (pfds[0].revents & error_events) {
+		fprintf(stderr, "Error while polling the signalfd\n");
+		return EVENT_ERROR;
+	}
+	if (pfds[0].revents & POLLIN) {
+		n = read(fds->sfd, &si, sizeof(si));
+		if (n != (ssize_t)sizeof(si)) {
+			return EVENT_NONE;
+		}
+		// SIGINT is the Ctrl+Alt+Del of Firecracker.
+		return si.ssi_signo == SIGCHLD ? EVENT_CHILD : EVENT_SHUTDOWN;
+	}
+
+	if (pfds[1].revents & error_events) {
+		fprintf(stderr, "Error while polling the power button\n");
+		close(fds->btn_fd);
+		fds->btn_fd = -1;
+		return EVENT_NONE;
+	}
+	n = read(fds->btn_fd, &ev, sizeof(ev));
+	if (n == (ssize_t)sizeof(ev) && ev.type == EV_KEY && ev.code == KEY_POWER && ev.value == 1) {
+		return EVENT_SHUTDOWN;
+	}
+
+	return EVENT_NONE;
 }

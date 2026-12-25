@@ -16,6 +16,7 @@
 #define COMMON_H 
 
 #include <ctype.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -47,6 +48,19 @@ struct net_config {
 	char *mask;
 };
 
+struct event_fds {
+	int sfd;
+	int btn_fd;
+};
+
+enum guest_event {
+	EVENT_NONE,	// Nothing that matters happened.
+	EVENT_CHILD,	// A child exited.
+	EVENT_SHUTDOWN,	// The guest was asked to shut down.
+	EVENT_TIMEOUT,	// The timeout expired.
+	EVENT_ERROR,	// Events can not be received any more.
+};
+
 int ensure_dir(const char *path);
 int mkdir_all(const char *path, mode_t mode, char *first_dir);
 int rm_empty_dirs(const char *dir, const char *top_dir);
@@ -54,6 +68,8 @@ char *skip_n_words(const char *str, size_t n);
 int is_block_fs(const char *fs_type);
 int is_network_fs(const char *fs_type);
 int is_cloud_storage_fs(const char *fs_type);
+int fill_parent_sigset(sigset_t *set);
+int wait_for_app(struct event_fds *fds, pid_t app_pid);
 
 // Platform specific functions
 int setup_console(void);
@@ -70,5 +86,9 @@ int set_default_route(void);
 void unmount_external(void);
 int set_subreaper(void);
 void request_reboot(void);
+int open_power_button(void);
+int setup_signalfd(int *sfd);
+int disable_cad(void);
+enum guest_event wait_for_event(struct event_fds *fds, int timeout_ms);
 
 #endif // COMMON_H
