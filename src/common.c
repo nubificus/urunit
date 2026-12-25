@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,6 +25,18 @@
 #include <ctype.h>
 
 #include "common.h"
+
+#define STATUS_MAX 255
+#define STATUS_MIN 0
+
+// Time to exit after SIGTERM, before SIGKILL.
+#define TERM_TIMEOUT_MS 5000
+
+// Time to reap after SIGKILL, before shutting down anyway.
+#define KILL_TIMEOUT_MS 1000
+
+// Wait for as long as it takes.
+#define NO_DEADLINE -1
 
 // ensure_dir: Makes sure a directory exists and if not it creates it.
 //
@@ -354,4 +369,161 @@ int is_cloud_storage_fs(const char *fs_type) {
 	}
 
 	return 0;
+}
+
+int fill_parent_sigset(sigset_t *set) {
+	const int signals[] = { SIGCHLD, SIGINT };
+	size_t i = 0;
+	int ret = 0;
+
+	ret = sigemptyset(set);
+	if (ret) {
+		perror("sigemptyset");
+		return -1;
+	}
+	for (i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
+		ret = sigaddset(set, signals[i]);
+		if (ret) {
+			perror("sigaddset");
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+// reap: Reap every child that has already exited, without blocking.
+//
+// Return value:
+// 0 if there are no children left, 1 if some are still running, or -1 on error.
+static int reap(const pid_t child_pid, int *child_exitcode_ptr) {
+	pid_t reaped_pid = 0;
+	int reaped_status = 0;
+
+	while (1) {
+		reaped_pid = waitpid(-1, &reaped_status, WNOHANG);
+		switch (reaped_pid) {
+		case -1:
+			if (errno == ECHILD) {
+				break;
+			}
+			perror("reaping");
+			return -1;
+
+		case 0:
+			return 1;
+		default:
+			DEBUG_PRINTF("Reaped process %d ", reaped_pid);
+			// A child was reaped. Check whether it's the app.
+			// If it is, then set the exit_code,
+			if (reaped_pid == child_pid) {
+				if (WIFEXITED(reaped_status)) {
+					DEBUG_PRINTF("with exit status %d\n", WEXITSTATUS(reaped_status));
+					// The app exited normally
+					*child_exitcode_ptr = WEXITSTATUS(reaped_status);
+				} else if (WIFSIGNALED(reaped_status)) {
+					DEBUG_PRINTF("with exit status %d\n", WTERMSIG(reaped_status));
+					/* The app was terminated. Emulate what sh / bash
+					 * would do, which is to return
+					 * 128 + signal number.
+					 */
+					*child_exitcode_ptr = 128 + WTERMSIG(reaped_status);
+				} else {
+					DEBUG_PRINT("with unknown exit status\n");
+					return -1;
+				}
+
+				// Be safe, ensure the status code is indeed between 0 and 255.
+				*child_exitcode_ptr = *child_exitcode_ptr % (STATUS_MAX - STATUS_MIN + 1);
+
+			}
+			continue;
+		}
+		/* If we make it here, that's because we did not continue in the switch case. */
+		break;
+	}
+
+	return 0;
+}
+
+static long long now_ms(void) {
+	struct timespec now = { 0 };
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+
+	return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void signal_all(int sig) {
+	int ret = 0;
+
+	ret = kill(-1, sig);
+	if (ret < 0) {
+		perror("signal all processes");
+	}
+}
+
+// reap_until: Reap the children until the given event arrives or, unless it is
+// NO_DEADLINE, the deadline passes.
+//
+// Return value:
+// 0 if there are no children left, 1 if some are still running, or -1 on error.
+static int reap_until(enum guest_event until, long long deadline, struct event_fds *fds,
+		      pid_t app_pid, int *app_exitcode) {
+	enum guest_event event = EVENT_NONE;
+	int timeout_ms = -1;
+	int ret = 0;
+
+	while (event != until) {
+		if (deadline != NO_DEADLINE) {
+			timeout_ms = deadline - now_ms();
+			if (timeout_ms <= 0) {
+				break;
+			}
+		}
+		event = wait_for_event(fds, timeout_ms);
+		if (event == EVENT_ERROR) {
+			return -1;
+		}
+		if (event == EVENT_CHILD) {
+			ret = reap(app_pid, app_exitcode);
+			if (ret != 1) {
+				return ret;
+			}
+		}
+	}
+
+	return 1;
+}
+
+// wait_for_app: Wait until the app and every other child exits. If the guest is
+// asked to shut down, terminate all processes first and then kill the ones that
+// are still running.
+//
+// Return value:
+// The app's exit code, or -1 if it is not known.
+int wait_for_app(struct event_fds *fds, pid_t app_pid) {
+	int app_exitcode = -1;
+	int ret = 0;
+
+	ret = reap_until(EVENT_SHUTDOWN, NO_DEADLINE, fds, app_pid, &app_exitcode);
+	if (ret == 0) {
+		return app_exitcode;
+	}
+
+	DEBUG_PRINT("Shutting down, sending SIGTERM to all processes\n");
+	signal_all(SIGTERM);
+	ret = reap_until(EVENT_TIMEOUT, now_ms() + TERM_TIMEOUT_MS, fds, app_pid, &app_exitcode);
+	if (ret == 0) {
+		return app_exitcode;
+	}
+
+	DEBUG_PRINT("Some processes are still running, sending SIGKILL\n");
+	signal_all(SIGKILL);
+	ret = reap_until(EVENT_TIMEOUT, now_ms() + KILL_TIMEOUT_MS, fds, app_pid, &app_exitcode);
+	if (ret != 0) {
+		fprintf(stderr, "Some processes survived SIGKILL, shutting down anyway\n");
+	}
+
+	return app_exitcode;
 }

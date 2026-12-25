@@ -739,3 +739,57 @@ void request_reboot(void) {
 	sync();
 	reboot(RB_AUTOBOOT);
 }
+
+// Reacting to guest shutdown events is only implemented for Linux. The next
+// functions keep the FreeBSD guest waiting for its application as usual.
+
+// disable_cad: There is no Ctrl+Alt+Del handling to change.
+//
+// Return value:
+// It always returns 0.
+int disable_cad(void) {
+	return 0;
+}
+
+// setup_signalfd: FreeBSD has no signalfd, so no signal is blocked and sfd is
+// set to -1.
+//
+// Return value:
+// It always returns 0.
+int setup_signalfd(int *sfd) {
+	*sfd = -1;
+
+	return 0;
+}
+
+// open_power_button: No power button device is used.
+//
+// Return value:
+// It always returns -1.
+int open_power_button(void) {
+	return -1;
+}
+
+// wait_for_event: Wait until a child exits, without reaping it. No other event
+// is received, so the arguments are unused.
+//
+// Return value:
+// The event that arrived.
+enum guest_event wait_for_event(struct event_fds *fds, int timeout_ms) {
+	siginfo_t info;
+	int ret = 0;
+
+	(void)fds;
+	(void)timeout_ms;
+
+	ret = waitid(P_ALL, 0, &info, WEXITED | WNOWAIT);
+	if (ret == 0 || errno == ECHILD) {
+		return EVENT_CHILD;
+	}
+	if (errno == EINTR) {
+		return EVENT_NONE;
+	}
+	perror("waitid");
+
+	return EVENT_ERROR;
+}

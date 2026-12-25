@@ -52,9 +52,6 @@
 
 #include "common.h"
 
-#define STATUS_MAX 255
-#define STATUS_MIN 0
-
 // ro_buf: A read-only pointer to read-only characters.
 typedef const char *const ro_buf;
 
@@ -107,6 +104,19 @@ int isolate_child(void) {
 	ret = sigprocmask(SIG_BLOCK, &set, NULL);
 	if (ret) {
 		perror("sigprocmask");
+		return 1;
+	}
+
+	// The parent blocked the signals of fill_parent_sigset before forking so they
+	// reach its signalfd. Reset the mask here so the app runs normally (execve
+	// keeps the signal mask but not the dispositions).
+	ret = fill_parent_sigset(&set);
+	if (ret) {
+		return 1;
+	}
+	ret = sigprocmask(SIG_UNBLOCK, &set, NULL);
+	if (ret) {
+		perror("sigprocmask unblock");
 		return 1;
 	}
 
@@ -1255,13 +1265,6 @@ int load_app_config(struct app_exec_config **config, char **config_buf) {
 		goto exit_load_app_config;
 	}
 
-	// We need to mount sysfs to read the data from retained initrd
-	ret = mount_special_fs();
-	if (ret != 0) {
-		fprintf(stderr, "Failed to mount special filesystems\n");
-		ret = 1;
-		goto exit_load_app_config;
-	}
 	*config = get_config_from_file(config_file, config_buf);
 	if (!*config) {
 		fprintf(stderr, "Failed to read the configuration from %s\n", config_file);
@@ -1685,60 +1688,11 @@ int spawn_app(int argc, char *argv[], pid_t *child_pid) {
 	return 0;
 }
 
-int reap(const pid_t child_pid, int *child_exitcode_ptr) {
-	pid_t reaped_pid = 0;
-	int reaped_status = 0;
-
-	while (1) {
-		reaped_pid = waitpid(-1, &reaped_status, 0);
-		switch (reaped_pid) {
-		case -1:
-			if (errno == ECHILD) {
-				break;
-			}
-			perror("reaping");
-			return 1;
-
-		case 0:
-			break;
-		default:
-			DEBUG_PRINTF("Reaped process %d ", reaped_pid);
-			// A child was reaped. Check whether it's the app.
-			// If it is, then set the exit_code,
-			if (reaped_pid == child_pid) {
-				if (WIFEXITED(reaped_status)) {
-					DEBUG_PRINTF("with exit status %d\n", WEXITSTATUS(reaped_status));
-					// The app exited normally
-					*child_exitcode_ptr = WEXITSTATUS(reaped_status);
-				} else if (WIFSIGNALED(reaped_status)) {
-					DEBUG_PRINTF("with exit status %d\n", WTERMSIG(reaped_status));
-					/* The app was terminated. Emulate what sh / bash
-					 * would do, which is to return
-					 * 128 + signal number.
-					 */
-					*child_exitcode_ptr = 128 + WTERMSIG(reaped_status);
-				} else {
-					DEBUG_PRINT("with unknown exit status\n");
-					return 1;
-				}
-
-				// Be safe, ensure the status code is indeed between 0 and 255.
-				*child_exitcode_ptr = *child_exitcode_ptr % (STATUS_MAX - STATUS_MIN + 1);
-
-			}
-			continue;
-		}
-		/* If we make it here, that's because we did not continue in the switch case. */
-		break;
-	}
-
-	return 0;
-}
-
 int main(int argc, char *argv[]) {
 	pid_t app_pid;
 	int ret = 0;
 	int app_exitcode = -1;
+	struct event_fds fds = { -1, -1 };
 	char *should_set_def_route = NULL;
 	uint8_t free_boot_var = 0;
 
@@ -1772,6 +1726,32 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 
+	// Block the shutdown-related signals and read them through a signalfd.
+	// Must happen before spawn_app so that no SIGCHLD is missed.
+	ret = setup_signalfd(&fds.sfd);
+	if (ret < 0) {
+		fprintf(stderr, "Failed to set up signalfd\n");
+		return 1;
+	}
+
+	// Route a guest Ctrl+Alt+Del (Firecracker x86) to PID 1 as SIGINT.
+	ret = disable_cad();
+	if (ret < 0) {
+		fprintf(stderr, "Failed to disable Ctrl+Alt+Del\n");
+		return 1;
+	}
+
+	// We need to mount sysfs to read the data from retained initrd and to
+	// find the power button, and /dev to open the power button.
+	ret = mount_special_fs();
+	if (ret != 0) {
+		fprintf(stderr, "Failed to mount special filesystems\n");
+		return 1;
+	}
+
+	// There may be no power button. The SIGINT path still works in that case.
+	fds.btn_fd = open_power_button();
+
 	DEBUG_PRINT("Spawn the app\n");
 	ret = spawn_app(argc, argv, &app_pid);
 	if (ret) {
@@ -1779,18 +1759,9 @@ int main(int argc, char *argv[]) {
 		return ret;
 	}
 
-	DEBUG_PRINT("Starting reaping loop\n");
-	while (1) {
-		ret = reap(app_pid, &app_exitcode);
-		if (ret) {
-			fprintf(stderr, "Error while reaping %d", ret);
-			break;
-		}
-
-		if (app_exitcode != -1) {
-			break;
-		}
-	}
+	DEBUG_PRINT("Waiting for the app\n");
+	app_exitcode = wait_for_app(&fds, app_pid);
+	DEBUG_PRINTF("App exited with code %d\n", app_exitcode);
 
 	DEBUG_PRINT("Exiting, will reboot in order to shutdown\n");
 	sync();
